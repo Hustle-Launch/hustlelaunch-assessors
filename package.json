@@ -1,0 +1,16 @@
+{
+  "name": "hustlelaunch-assessors",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun run --filter '*' build",
+    "link-all": "cd packages/technical-seo-assessor && bun link && cd ../local-seo-assessor && bun link && cd ../marketing-health-assessor && bun link && cd ../webdesign-assessor && bun link"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.1.0",
+    "typescript": "^5.3.0"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "local-seo-assessor",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "local-seo-assessor": "./src/cli.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "start": "bun run src/cli.ts",
+    "build": "bun build src/cli.ts --outdir dist --target node"
+  },
+  "dependencies": {
+    "@hustlelaunch/assessor-shared": "workspace:*",
+    "commander": "^12.0.0"
+  }
+}
