@@ -1,11 +1,15 @@
 import {
   AssessmentResult,
+  AssessorOptions,
   Issue,
   normalizeUrl,
-  extractDomain,
   fetchPage,
   parseHtml,
+  parseHttpUrl,
+  hostnameMatches,
+  extractVisibleText,
   calculateGrade,
+  formatErrorMessage,
 } from '@hustlelaunch/assessor-shared';
 
 export interface LocalSEODetails {
@@ -23,23 +27,77 @@ export interface LocalSEODetails {
   contactPage: boolean;
 }
 
+export interface LocalSEOOptions extends AssessorOptions {
+  businessName?: string;
+}
+
 const LOCAL_KEYWORDS = [
-  'local', 'near me', 'nearby', 'area', 'region', 'city', 'town', 'county',
-  'neighborhood', 'community', 'serving', 'service area', 'location',
+  'local',
+  'near me',
+  'nearby',
+  'area',
+  'region',
+  'city',
+  'town',
+  'county',
+  'neighborhood',
+  'community',
+  'serving',
+  'service area',
+  'location',
 ];
 
-const PHONE_REGEX = /(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g;
-const ADDRESS_REGEX = /\d{1,5}\s[\w\s]{1,50}(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|court|ct|place|pl)[\s,]+[\w\s]+,?\s*[A-Z]{2}\s*\d{5}(?:-\d{4})?/gi;
+const PHONE_REGEX = /(?<!\d)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/g;
 
-export async function assessLocalSEO(inputUrl: string, options?: { businessName?: string }): Promise<AssessmentResult> {
+// Bounded, non-overlapping US street address pattern (linear worst-case matching).
+const ADDRESS_REGEX =
+  /\b\d{1,5}\s+[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|court|ct|place|pl|parkway|pkwy)\.?[\t ]*(?:,[\t ]{0,3}|[\t ]{1,3})[A-Za-z][A-Za-z.'-]{0,24}(?:[\t ]+[A-Za-z.'-]{1,24}){0,2}[\t ]*,?[\t ]{1,3}([A-Za-z]{2})[\t ]{1,3}\d{5}(?:-\d{4})?\b/gi;
+
+const HOURS_PATTERNS = [
+  /\b(?:business|opening|store|office)\s+hours\b/i,
+  /\bhours\s*:/i,
+  /\bopen\s+(?:daily|24\b|\d|mon|tue|wed|thu|fri|sat|sun)/i,
+  /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon\s*[-–]\s*fri)\b/i,
+  /\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)\b/i,
+];
+
+function findPhysicalAddress(text: string): string | null {
+  ADDRESS_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ADDRESS_REGEX.exec(text)) !== null) {
+    const state = match[1];
+    // Require uppercase 2-letter US state abbreviation to avoid matching lowercase words like "in"/"or".
+    if (state === state.toUpperCase()) {
+      return match[0].trim();
+    }
+  }
+  return null;
+}
+
+function isGoogleReviewUrl(parsed: URL): boolean {
+  const host = parsed.hostname.toLowerCase();
+  if (
+    hostnameMatches(host, 'g.page') ||
+    hostnameMatches(host, 'business.google.com') ||
+    hostnameMatches(host, 'maps.google.com') ||
+    hostnameMatches(host, 'maps.app.goo.gl')
+  ) {
+    return true;
+  }
+  return hostnameMatches(host, 'google.com') && parsed.pathname.toLowerCase().startsWith('/maps');
+}
+
+export async function assessLocalSEO(
+  inputUrl: string,
+  options?: LocalSEOOptions,
+): Promise<AssessmentResult<LocalSEODetails>> {
   const url = normalizeUrl(inputUrl);
-  const domain = extractDomain(url);
   const issues: Issue[] = [];
   const recommendations: string[] = [];
   let score = 100;
 
   const details: LocalSEODetails = {
-    businessName: options?.businessName || null,
+    businessName: options?.businessName?.trim() || null,
     address: { found: false, value: null },
     phone: { found: false, values: [] },
     localKeywords: { found: [], density: 0 },
@@ -56,15 +114,17 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
   // Fetch main page
   let $: ReturnType<typeof parseHtml>;
   let html: string;
+  let finalUrl = url;
   try {
-    const result = await fetchPage(url);
+    const result = await fetchPage(url, options);
     html = result.html;
+    finalUrl = result.finalUrl;
     $ = parseHtml(html);
   } catch (error) {
     issues.push({
       severity: 'critical',
       category: 'Accessibility',
-      message: `Failed to fetch page: ${error}`,
+      message: `Failed to fetch page: ${formatErrorMessage(error)}`,
       impact: 'Cannot assess local SEO',
     });
     return {
@@ -78,17 +138,25 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
     };
   }
 
+  const ldJsonScripts = $('script[type]').filter((_, el) => {
+    const typeAttr = ($(el).attr('type') || '').split(';', 1)[0].trim().toLowerCase();
+    return typeAttr === 'application/ld+json';
+  });
+
   // Try to detect business name if not provided
   if (!details.businessName) {
-    const ogSiteName = $('meta[property="og:site_name"]').attr('content');
-    const schemaName = $('script[type="application/ld+json"]').text().match(/"name"\s*:\s*"([^"]+)"/)?.[1];
-    details.businessName = ogSiteName || schemaName || $('title').first().text().split('|')[0]?.trim() || null;
+    const ogSiteName = $('meta[property="og:site_name"]').attr('content')?.trim();
+    const schemaName = ldJsonScripts.text().match(/"name"\s*:\s*"([^"]+)"/)?.[1]?.trim();
+    const headTitle = $('head title').first().text().split('|')[0]?.trim();
+    details.businessName = ogSiteName || schemaName || headTitle || null;
   }
 
+  // Extract visible page text (excluding script/style/noscript)
+  const pageText = extractVisibleText($);
+
   // Check for phone numbers
-  const pageText = $('body').text();
   const phones = pageText.match(PHONE_REGEX) || [];
-  const uniquePhones = [...new Set(phones)];
+  const uniquePhones = [...new Set(phones.map((p) => p.trim()))];
   details.phone = { found: uniquePhones.length > 0, values: uniquePhones };
 
   if (!details.phone.found) {
@@ -103,12 +171,13 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
   }
 
   // Check for addresses
-  const addresses = pageText.match(ADDRESS_REGEX) || [];
-  if (addresses.length > 0) {
-    details.address = { found: true, value: addresses[0] };
+  const matchedAddress = findPhysicalAddress(pageText);
+  if (matchedAddress) {
+    details.address = { found: true, value: matchedAddress };
   } else {
     // Try to find address in structured data
-    const addressMatch = html.match(/"streetAddress"\s*:\s*"([^"]+)"/);
+    const addressMatch = ldJsonScripts.text().match(/"streetAddress"\s*:\s*"([^"]+)"/)
+      ?? html.match(/"streetAddress"\s*:\s*"([^"]+)"/);
     if (addressMatch) {
       details.address = { found: true, value: addressMatch[1] };
     }
@@ -126,10 +195,13 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
   }
 
   // Check for LocalBusiness schema
-  const ldJsonScripts = $('script[type="application/ld+json"]');
   ldJsonScripts.each((_, el) => {
     const content = $(el).html() || '';
-    if (content.includes('LocalBusiness') || content.includes('Organization') || content.includes('Store')) {
+    if (
+      content.includes('LocalBusiness') ||
+      content.includes('Organization') ||
+      content.includes('Store')
+    ) {
       details.schemaLocalBusiness = true;
     }
     if (content.includes('openingHours') || content.includes('OpeningHoursSpecification')) {
@@ -149,8 +221,11 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
   }
 
   // Check for Google Maps embed
-  details.googleMapsEmbed = html.includes('google.com/maps') || html.includes('maps.google.com') || $('iframe[src*="maps"]').length > 0;
-  
+  details.googleMapsEmbed =
+    html.includes('google.com/maps') ||
+    html.includes('maps.google.com') ||
+    $('iframe[src*="maps"]').length > 0;
+
   if (!details.googleMapsEmbed) {
     score -= 5;
     issues.push({
@@ -164,7 +239,7 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
 
   // Check for local keywords
   const lowerText = pageText.toLowerCase();
-  const foundKeywords = LOCAL_KEYWORDS.filter(kw => lowerText.includes(kw));
+  const foundKeywords = LOCAL_KEYWORDS.filter((kw) => lowerText.includes(kw));
   details.localKeywords = {
     found: foundKeywords,
     density: foundKeywords.length / LOCAL_KEYWORDS.length,
@@ -181,20 +256,28 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
     recommendations.push('Include city/region names and "near me" variations in content');
   }
 
-  // Check for review platform links
-  const reviewPlatforms = [
-    { name: 'Google', patterns: ['google.com/maps', 'g.page', 'business.google'] },
-    { name: 'Yelp', patterns: ['yelp.com'] },
-    { name: 'Facebook', patterns: ['facebook.com'] },
-    { name: 'TripAdvisor', patterns: ['tripadvisor.com'] },
-    { name: 'BBB', patterns: ['bbb.org'] },
-    { name: 'Trustpilot', patterns: ['trustpilot.com'] },
+  // Check for review platform links (parsed HTTP/HTTPS hostnames only)
+  const reviewDomains = [
+    { name: 'Yelp', domain: 'yelp.com' },
+    { name: 'Facebook', domain: 'facebook.com' },
+    { name: 'TripAdvisor', domain: 'tripadvisor.com' },
+    { name: 'BBB', domain: 'bbb.org' },
+    { name: 'Trustpilot', domain: 'trustpilot.com' },
   ];
 
   $('a[href]').each((_, el) => {
     const href = $(el).attr('href') || '';
-    for (const platform of reviewPlatforms) {
-      if (platform.patterns.some(p => href.includes(p))) {
+    const parsed = parseHttpUrl(href, finalUrl);
+    if (!parsed) return;
+
+    if (isGoogleReviewUrl(parsed)) {
+      if (!details.reviewPlatformLinks.includes('Google')) {
+        details.reviewPlatformLinks.push('Google');
+      }
+    }
+
+    for (const platform of reviewDomains) {
+      if (hostnameMatches(parsed.hostname, platform.domain)) {
         if (!details.reviewPlatformLinks.includes(platform.name)) {
           details.reviewPlatformLinks.push(platform.name);
         }
@@ -213,9 +296,14 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
     recommendations.push('Link to your Google Business Profile and other review platforms');
   }
 
-  // Check for contact page
-  const contactLinks = $('a[href*="contact"], a:contains("Contact")').length;
-  details.contactPage = contactLinks > 0;
+  // Check for contact page (standard case-insensitive href & anchor text check)
+  details.contactPage = $('a')
+    .toArray()
+    .some((el) => {
+      const href = ($(el).attr('href') || '').toLowerCase();
+      const text = $(el).text().toLowerCase();
+      return href.includes('contact') || text.includes('contact');
+    });
 
   if (!details.contactPage) {
     score -= 5;
@@ -230,9 +318,7 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
 
   // Check hours of operation
   if (!details.hoursOfOperation) {
-    const hoursKeywords = ['hours', 'open', 'monday', 'tuesday', 'am', 'pm'];
-    const hasHoursText = hoursKeywords.some(kw => lowerText.includes(kw));
-    details.hoursOfOperation = hasHoursText;
+    details.hoursOfOperation = HOURS_PATTERNS.some((pattern) => pattern.test(pageText));
   }
 
   if (!details.hoursOfOperation) {
@@ -241,26 +327,26 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
       severity: 'info',
       category: 'Local Info',
       message: 'Business hours not clearly displayed',
-      impact: 'Customers may not know when you\'re open',
+      impact: "Customers may not know when you're open",
     });
     recommendations.push('Display business hours prominently, ideally in schema markup');
   }
 
-  // NAP consistency check (simplified - checking if name/address/phone appear together)
+  // NAP completeness check (single-page presence of name, address, and phone)
   if (details.businessName && details.address.found && details.phone.found) {
     details.napConsistency.score = 100;
   } else {
-    const missing = [];
+    const missing: string[] = [];
     if (!details.businessName) missing.push('name');
     if (!details.address.found) missing.push('address');
     if (!details.phone.found) missing.push('phone');
-    details.napConsistency.issues = missing.map(m => `Missing ${m}`);
-    details.napConsistency.score = Math.round((3 - missing.length) / 3 * 100);
+    details.napConsistency.issues = missing.map((m) => `Missing ${m}`);
+    details.napConsistency.score = Math.round(((3 - missing.length) / 3) * 100);
   }
 
   // Check for service areas
   const serviceAreaPatterns = ['service area', 'serving', 'we serve', 'locations'];
-  serviceAreaPatterns.forEach(pattern => {
+  serviceAreaPatterns.forEach((pattern) => {
     if (lowerText.includes(pattern)) {
       details.serviceAreas.push(pattern);
     }
@@ -270,7 +356,7 @@ export async function assessLocalSEO(inputUrl: string, options?: { businessName?
   score = Math.max(0, Math.min(100, score));
 
   return {
-    url,
+    url: finalUrl,
     timestamp: new Date().toISOString(),
     score,
     grade: calculateGrade(score),

@@ -28,13 +28,13 @@ marketing-health-assessor example.com -o marketing-report.json
 
 ## What It Checks
 
-- **Social media presence** - Links to Facebook, Twitter/X, Instagram, LinkedIn, YouTube, TikTok
+- **Social media presence** - Links to Facebook, Twitter/X, Instagram, LinkedIn, YouTube, TikTok, Pinterest, Threads
 - **Share buttons** - Social sharing functionality
 - **Email capture** - Newsletter signup forms, lead magnets
 - **CTAs** - Call-to-action buttons, above-fold placement
 - **Blog/Content** - Blog presence for content marketing
 - **Analytics** - Google Analytics, Facebook Pixel, other tracking
-- **Trust elements** - Testimonials, reviews, certifications
+- **Trust elements** - Testimonials, reviews, press/partner mentions
 - **Conversion elements** - Free trial, pricing, demo, consultation offers
 
 ## Output

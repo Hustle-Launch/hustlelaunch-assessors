@@ -3,3 +3,10 @@ dist/
 *.log
 .DS_Store
 .fallow/
+.env
+.env.*
+coverage/
+*.tsbuildinfo
+.claude/settings.local.json
+*.pem
+*.key

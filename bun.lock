@@ -1,11 +1,12 @@
 {
   "lockfileVersion": 1,
+  "configVersion": 0,
   "workspaces": {
     "": {
       "name": "hustlelaunch-assessors",
       "devDependencies": {
-        "@types/bun": "latest",
-        "typescript": "latest",
+        "@types/bun": "^1.3.13",
+        "typescript": "^6.0.3",
       },
     },
     "packages/local-seo-assessor": {

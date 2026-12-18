@@ -56,7 +56,6 @@ webdesign-assessor example.com -o design-report.json
 ### Visual Hierarchy
 - Hero section
 - Heading structure (H1-H4)
-- Consistent styling
 
 ### Navigation
 - Main nav presence

@@ -1,32 +1,33 @@
 #!/usr/bin/env bun
-import { program } from 'commander';
+import { Option, program } from 'commander';
 import { assessTechnicalSEO } from './index.js';
-import { formatOutput } from '@hustlelaunch/assessor-shared';
+import {
+  formatErrorMessage,
+  type OutputFormat,
+  validateOutputPath,
+  writeAssessmentOutput,
+} from '@hustlelaunch/assessor-shared';
 
 program
   .name('technical-seo-assessor')
   .description('Assess technical SEO health of a website')
   .version('1.0.0')
   .argument('<url>', 'URL or domain to assess')
-  .option('-f, --format <format>', 'Output format (json|pretty)', 'json')
+  .addOption(
+    new Option('-f, --format <format>', 'Output format')
+      .choices(['json', 'pretty'])
+      .default('json'),
+  )
   .option('-o, --output <file>', 'Write output to file')
-  .action(async (url: string, options: { format: 'json' | 'pretty'; output?: string }) => {
+  .action(async (url: string, options: { format: OutputFormat; output?: string }) => {
     try {
+      validateOutputPath(options.output);
       const result = await assessTechnicalSEO(url);
-      const output = formatOutput(result, options.format);
-      
-      if (options.output) {
-        await Bun.write(options.output, output);
-        console.error(`Results written to ${options.output}`);
-      } else {
-        console.log(output);
-      }
-      
-      process.exit(result.score >= 60 ? 0 : 1);
+      process.exitCode = await writeAssessmentOutput(result, options);
     } catch (error) {
-      console.error('Error:', error);
-      process.exit(1);
+      console.error(`Error: ${formatErrorMessage(error)}`);
+      process.exitCode = 1;
     }
   });
 
-program.parse();
+await program.parseAsync();

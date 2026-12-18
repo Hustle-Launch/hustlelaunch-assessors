@@ -1,33 +1,39 @@
 #!/usr/bin/env bun
-import { program } from 'commander';
+import { Option, program } from 'commander';
 import { assessLocalSEO } from './index.js';
-import { formatOutput } from '@hustlelaunch/assessor-shared';
+import {
+  formatErrorMessage,
+  type OutputFormat,
+  validateOutputPath,
+  writeAssessmentOutput,
+} from '@hustlelaunch/assessor-shared';
 
 program
   .name('local-seo-assessor')
   .description('Assess local SEO health of a business website')
   .version('1.0.0')
   .argument('<url>', 'URL or domain to assess')
-  .option('-n, --business-name <name>', 'Business name to check')
-  .option('-f, --format <format>', 'Output format (json|pretty)', 'json')
+  .option('-n, --business-name <name>', 'Business name override for NAP reporting')
+  .addOption(
+    new Option('-f, --format <format>', 'Output format')
+      .choices(['json', 'pretty'])
+      .default('json'),
+  )
   .option('-o, --output <file>', 'Write output to file')
-  .action(async (url: string, options: { businessName?: string; format: 'json' | 'pretty'; output?: string }) => {
-    try {
-      const result = await assessLocalSEO(url, { businessName: options.businessName });
-      const output = formatOutput(result, options.format);
-      
-      if (options.output) {
-        await Bun.write(options.output, output);
-        console.error(`Results written to ${options.output}`);
-      } else {
-        console.log(output);
+  .action(
+    async (
+      url: string,
+      options: { businessName?: string; format: OutputFormat; output?: string },
+    ) => {
+      try {
+        validateOutputPath(options.output);
+        const result = await assessLocalSEO(url, { businessName: options.businessName });
+        process.exitCode = await writeAssessmentOutput(result, options);
+      } catch (error) {
+        console.error(`Error: ${formatErrorMessage(error)}`);
+        process.exitCode = 1;
       }
-      
-      process.exit(result.score >= 60 ? 0 : 1);
-    } catch (error) {
-      console.error('Error:', error);
-      process.exit(1);
-    }
-  });
+    },
+  );
 
-program.parse();
+await program.parseAsync();

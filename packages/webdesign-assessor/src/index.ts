@@ -1,10 +1,13 @@
 import {
   AssessmentResult,
+  AssessorOptions,
   Issue,
   normalizeUrl,
   fetchPage,
   parseHtml,
+  extractVisibleText,
   calculateGrade,
+  formatErrorMessage,
 } from '@hustlelaunch/assessor-shared';
 
 export interface WebDesignDetails {
@@ -58,7 +61,13 @@ export interface WebDesignDetails {
   };
 }
 
-export async function assessWebDesign(inputUrl: string): Promise<AssessmentResult> {
+const NON_LABELED_INPUT_TYPES = new Set(['hidden', 'submit', 'button', 'reset', 'image']);
+const PHONE_CONTACT_REGEX = /(?<!\d)\d{3}[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/;
+
+export async function assessWebDesign(
+  inputUrl: string,
+  options?: AssessorOptions,
+): Promise<AssessmentResult<WebDesignDetails>> {
   const url = normalizeUrl(inputUrl);
   const issues: Issue[] = [];
   const recommendations: string[] = [];
@@ -118,9 +127,11 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
   // Fetch main page
   let $: ReturnType<typeof parseHtml>;
   let html: string;
+  let finalUrl = url;
   try {
-    const result = await fetchPage(url);
+    const result = await fetchPage(url, options);
     html = result.html;
+    finalUrl = result.finalUrl;
     details.performance.loadTimeMs = result.loadTime;
     details.performance.htmlSizeKb = Math.round(html.length / 1024);
     $ = parseHtml(html);
@@ -128,7 +139,7 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
     issues.push({
       severity: 'critical',
       category: 'Accessibility',
-      message: `Failed to fetch page: ${error}`,
+      message: `Failed to fetch page: ${formatErrorMessage(error)}`,
       impact: 'Cannot assess web design',
     });
     return {
@@ -143,11 +154,14 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
   }
 
   // ==================== MOBILE RESPONSIVENESS ====================
-  
-  // Check viewport
-  const viewport = $('meta[name="viewport"]');
-  details.mobile.hasViewport = viewport.length > 0;
-  details.mobile.viewportContent = viewport.attr('content') || null;
+
+  // Check viewport (case-insensitive name, requires non-empty content)
+  const viewportEl = $('meta[name]')
+    .toArray()
+    .find((el) => ($(el).attr('name') || '').trim().toLowerCase() === 'viewport');
+  const viewportContent = viewportEl ? ($(viewportEl).attr('content') || '').trim() : '';
+  details.mobile.hasViewport = viewportContent.length > 0;
+  details.mobile.viewportContent = viewportContent || null;
 
   if (!details.mobile.hasViewport) {
     score -= 15;
@@ -157,7 +171,9 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
       message: 'Missing viewport meta tag',
       impact: 'Site will not display correctly on mobile devices',
     });
-    recommendations.push('Add <meta name="viewport" content="width=device-width, initial-scale=1">');
+    recommendations.push(
+      'Add <meta name="viewport" content="width=device-width, initial-scale=1">',
+    );
   }
 
   // Check for responsive images
@@ -243,8 +259,8 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
 
   // ==================== ACCESSIBILITY ====================
 
-  // Lang attribute
-  details.accessibility.hasLangAttr = !!$('html').attr('lang');
+  // Lang attribute (must be non-empty after trimming)
+  details.accessibility.hasLangAttr = Boolean($('html').attr('lang')?.trim());
   if (!details.accessibility.hasLangAttr) {
     score -= 5;
     issues.push({
@@ -257,28 +273,43 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
   }
 
   // Skip link
-  details.accessibility.hasSkipLink = $('a[href="#main"], a[href="#content"], .skip-link, .skip-to-content').length > 0;
+  details.accessibility.hasSkipLink =
+    $('a[href="#main"], a[href="#content"], .skip-link, .skip-to-content').length > 0;
 
-  // Form labels
+  // Form labels (pre-collect label[for] IDs into a Set to avoid CSS selector injection)
+  const labelForIds = new Set<string>();
+  $('label[for]').each((_, el) => {
+    const targetId = $(el).attr('for');
+    if (targetId) {
+      labelForIds.add(targetId);
+    }
+  });
+
   $('input, select, textarea').each((_, el) => {
     const $input = $(el);
-    const type = $input.attr('type');
-    if (type === 'hidden' || type === 'submit' || type === 'button') return;
-    
+    const type = ($input.attr('type') || '').trim().toLowerCase();
+    if (NON_LABELED_INPUT_TYPES.has(type)) return;
+
     details.accessibility.formLabels.total++;
     const id = $input.attr('id');
-    const hasLabel = id && $(`label[for="${id}"]`).length > 0;
-    const hasAriaLabel = !!$input.attr('aria-label') || !!$input.attr('aria-labelledby');
-    const hasPlaceholder = !!$input.attr('placeholder');
-    
-    if (hasLabel || hasAriaLabel || hasPlaceholder) {
+    const hasForLabel = Boolean(id && labelForIds.has(id));
+    const hasWrappedLabel = $input.closest('label').length > 0;
+    const hasAriaLabel =
+      Boolean($input.attr('aria-label')?.trim()) ||
+      Boolean($input.attr('aria-labelledby')?.trim());
+    const hasPlaceholder = Boolean($input.attr('placeholder')?.trim());
+
+    if (hasForLabel || hasWrappedLabel || hasAriaLabel || hasPlaceholder) {
       details.accessibility.formLabels.labeled++;
     }
   });
 
-  if (details.accessibility.formLabels.total > 0 && 
-      details.accessibility.formLabels.labeled < details.accessibility.formLabels.total) {
-    const unlabeled = details.accessibility.formLabels.total - details.accessibility.formLabels.labeled;
+  if (
+    details.accessibility.formLabels.total > 0 &&
+    details.accessibility.formLabels.labeled < details.accessibility.formLabels.total
+  ) {
+    const unlabeled =
+      details.accessibility.formLabels.total - details.accessibility.formLabels.labeled;
     score -= Math.min(10, unlabeled * 2);
     issues.push({
       severity: 'warning',
@@ -297,8 +328,10 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
     }
   });
 
-  if (details.accessibility.altTexts.total > 0 && 
-      details.accessibility.altTexts.withAlt < details.accessibility.altTexts.total) {
+  if (
+    details.accessibility.altTexts.total > 0 &&
+    details.accessibility.altTexts.withAlt < details.accessibility.altTexts.total
+  ) {
     const missing = details.accessibility.altTexts.total - details.accessibility.altTexts.withAlt;
     const ratio = missing / details.accessibility.altTexts.total;
     score -= Math.min(10, Math.ceil(ratio * 15));
@@ -312,15 +345,28 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
   }
 
   // ARIA landmarks
-  details.accessibility.ariaLandmarks = $('[role="main"], [role="navigation"], [role="banner"], [role="contentinfo"], main, nav, header, footer').length;
+  details.accessibility.ariaLandmarks = $(
+    '[role="main"], [role="navigation"], [role="banner"], [role="contentinfo"], main, nav, header, footer',
+  ).length;
 
   // ==================== CONVERSION ELEMENTS ====================
 
   // CTA buttons
-  const ctaKeywords = ['get started', 'sign up', 'buy', 'contact', 'call', 'book', 'schedule', 'free', 'try', 'demo'];
+  const ctaKeywords = [
+    'get started',
+    'sign up',
+    'buy',
+    'contact',
+    'call',
+    'book',
+    'schedule',
+    'free',
+    'try',
+    'demo',
+  ];
   $('button, a.btn, .button, [class*="cta"]').each((_, el) => {
     const text = $(el).text().toLowerCase();
-    if (ctaKeywords.some(kw => text.includes(kw))) {
+    if (ctaKeywords.some((kw) => text.includes(kw))) {
       details.conversion.ctaButtons++;
     }
   });
@@ -328,9 +374,9 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
   // Forms
   details.conversion.forms = $('form').length;
 
-  // Above fold CTA
-  const heroArea = $('header, [class*="hero"], [class*="banner"], section:first').text().toLowerCase();
-  details.conversion.aboveFoldCta = ctaKeywords.some(kw => heroArea.includes(kw));
+  // Above fold CTA (standard selectors only, replacing jQuery-only section:first)
+  const heroArea = `${$('header, [class*="hero"], [class*="banner"]').text()} ${$('section').first().text()}`.toLowerCase();
+  details.conversion.aboveFoldCta = ctaKeywords.some((kw) => heroArea.includes(kw));
 
   if (details.conversion.ctaButtons === 0) {
     score -= 10;
@@ -338,7 +384,7 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
       severity: 'critical',
       category: 'Conversion',
       message: 'No clear CTA buttons found',
-      impact: 'Users don\'t know what action to take',
+      impact: "Users don't know what action to take",
     });
     recommendations.push('Add prominent call-to-action buttons');
   }
@@ -354,15 +400,25 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
     recommendations.push('Add a clear CTA in the hero/header section');
   }
 
-  // Contact info
-  const pageText = $('body').text();
-  details.conversion.contactInfo = pageText.match(/\d{3}[-.\s]?\d{3}[-.\s]?\d{4}/) !== null || 
-    pageText.toLowerCase().includes('contact');
+  // Contact info (visible text only, digit-bounded phone match)
+  const pageText = extractVisibleText($);
+  const lowerPageText = pageText.toLowerCase();
+  details.conversion.contactInfo =
+    PHONE_CONTACT_REGEX.test(pageText) || lowerPageText.includes('contact');
 
   // Trust elements
-  const trustPatterns = ['testimonial', 'review', 'client', 'partner', 'trusted', 'certified', 'award', 'guarantee'];
-  trustPatterns.forEach(p => {
-    if (pageText.toLowerCase().includes(p)) details.conversion.trustElements++;
+  const trustPatterns = [
+    'testimonial',
+    'review',
+    'client',
+    'partner',
+    'trusted',
+    'certified',
+    'award',
+    'guarantee',
+  ];
+  trustPatterns.forEach((p) => {
+    if (lowerPageText.includes(p)) details.conversion.trustElements++;
   });
 
   if (details.conversion.trustElements === 0) {
@@ -378,7 +434,8 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
 
   // ==================== VISUAL HIERARCHY ====================
 
-  details.visualHierarchy.hasHero = $('[class*="hero"], [class*="banner"], [class*="jumbotron"]').length > 0 ||
+  details.visualHierarchy.hasHero =
+    $('[class*="hero"], [class*="banner"], [class*="jumbotron"]').length > 0 ||
     $('header').find('h1').length > 0;
 
   details.visualHierarchy.headingStructure = {
@@ -417,8 +474,10 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
   details.navigation.hasFooter = footer.length > 0;
   details.navigation.footerLinks = footer.find('a').length;
 
-  details.navigation.hasBreadcrumbs = $('[class*="breadcrumb"], [aria-label="breadcrumb"]').length > 0;
-  details.navigation.hasSearch = $('input[type="search"], [class*="search"], [role="search"]').length > 0;
+  details.navigation.hasBreadcrumbs =
+    $('[class*="breadcrumb"], [aria-label="breadcrumb"]').length > 0;
+  details.navigation.hasSearch =
+    $('input[type="search"], [class*="search"], [role="search"]').length > 0;
 
   if (!details.navigation.hasMainNav) {
     score -= 10;
@@ -446,7 +505,7 @@ export async function assessWebDesign(inputUrl: string): Promise<AssessmentResul
   score = Math.max(0, Math.min(100, score));
 
   return {
-    url,
+    url: finalUrl,
     timestamp: new Date().toISOString(),
     score,
     grade: calculateGrade(score),

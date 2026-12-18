@@ -7,6 +7,8 @@
   ],
   "scripts": {
     "build": "bun run --filter '*' build",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
     "link-all": "cd packages/technical-seo-assessor && bun link && cd ../local-seo-assessor && bun link && cd ../marketing-health-assessor && bun link && cd ../webdesign-assessor && bun link"
   },
   "devDependencies": {

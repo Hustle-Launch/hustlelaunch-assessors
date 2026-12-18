@@ -1,11 +1,15 @@
 import {
   AssessmentResult,
+  AssessorOptions,
   Issue,
   normalizeUrl,
   extractDomain,
   fetchPage,
+  fetchResource,
   parseHtml,
+  parseHttpUrl,
   calculateGrade,
+  formatErrorMessage,
 } from '@hustlelaunch/assessor-shared';
 
 export interface TechnicalSEODetails {
@@ -26,21 +30,63 @@ export interface TechnicalSEODetails {
   images: { total: number; withAlt: number; withoutAlt: number };
 }
 
-export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentResult> {
+function stripWww(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '');
+}
+
+function extractJsonLdTypes(data: unknown): string[] {
+  const types: string[] = [];
+
+  const collect = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) collect(item);
+      return;
+    }
+
+    const record = node as Record<string, unknown>;
+    const rawType = record['@type'];
+    if (typeof rawType === 'string' && rawType.trim()) {
+      types.push(rawType.trim());
+    } else if (Array.isArray(rawType)) {
+      for (const entry of rawType) {
+        if (typeof entry === 'string' && entry.trim()) {
+          types.push(entry.trim());
+        }
+      }
+    } else if (Array.isArray(record['@graph'])) {
+      types.push('Graph');
+    }
+  };
+
+  collect(data);
+  if (types.length === 0 && data && typeof data === 'object') {
+    types.push('Unknown');
+  }
+  return types;
+}
+
+export async function assessTechnicalSEO(
+  inputUrl: string,
+  options?: AssessorOptions,
+): Promise<AssessmentResult<TechnicalSEODetails>> {
   const url = normalizeUrl(inputUrl);
-  const domain = extractDomain(url);
   const issues: Issue[] = [];
   const recommendations: string[] = [];
   let score = 100;
 
+  const initialRobotsUrl = new URL('/robots.txt', url).href;
   const details: TechnicalSEODetails = {
     title: { present: false, length: 0, value: null },
     metaDescription: { present: false, length: 0, value: null },
     h1Tags: { count: 0, values: [] },
     canonicalUrl: null,
-    robotsTxt: { present: false, url: `${url}/robots.txt`, issues: [] },
+    robotsTxt: { present: false, url: initialRobotsUrl, issues: [] },
     sitemap: { present: false, url: '', entriesCount: 0 },
-    ssl: { secure: url.startsWith('https'), protocol: url.startsWith('https') ? 'HTTPS' : 'HTTP' },
+    ssl: {
+      secure: url.startsWith('https://'),
+      protocol: url.startsWith('https://') ? 'HTTPS' : 'HTTP',
+    },
     mobileViewport: false,
     structuredData: { present: false, types: [] },
     openGraph: { present: false, tags: [] },
@@ -53,16 +99,23 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
 
   // Fetch main page
   let $: ReturnType<typeof parseHtml>;
+  let finalUrl = url;
   try {
-    const { html, loadTime } = await fetchPage(url);
-    details.loadTime = loadTime;
-    details.contentLength = html.length;
-    $ = parseHtml(html);
+    const page = await fetchPage(url, options);
+    finalUrl = page.finalUrl;
+    details.loadTime = page.loadTime;
+    details.contentLength = page.html.length;
+    details.ssl = {
+      secure: finalUrl.startsWith('https://'),
+      protocol: finalUrl.startsWith('https://') ? 'HTTPS' : 'HTTP',
+    };
+    details.robotsTxt.url = new URL('/robots.txt', finalUrl).href;
+    $ = parseHtml(page.html);
   } catch (error) {
     issues.push({
       severity: 'critical',
       category: 'Accessibility',
-      message: `Failed to fetch page: ${error}`,
+      message: `Failed to fetch page: ${formatErrorMessage(error)}`,
       impact: 'Site may be down or blocking crawlers',
     });
     return {
@@ -76,6 +129,8 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     };
   }
 
+  const normalizedFinalHost = stripWww(extractDomain(finalUrl));
+
   // Check SSL/HTTPS
   if (!details.ssl.secure) {
     score -= 15;
@@ -88,8 +143,8 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     recommendations.push('Install SSL certificate and redirect HTTP to HTTPS');
   }
 
-  // Check title tag
-  const title = $('title').first().text().trim();
+  // Check title tag (prefer <head><title>, avoiding inline <svg><title>)
+  const title = $('head title').first().text().trim();
   details.title = {
     present: !!title,
     length: title.length,
@@ -125,8 +180,11 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     recommendations.push('Shorten title to under 60 characters');
   }
 
-  // Check meta description
-  const metaDesc = $('meta[name="description"]').attr('content')?.trim() || '';
+  // Check meta description (case-insensitive name attribute)
+  const metaDescEl = $('meta[name]')
+    .toArray()
+    .find((el) => ($(el).attr('name') || '').trim().toLowerCase() === 'description');
+  const metaDesc = metaDescEl ? ($(metaDescEl).attr('content') || '').trim() : '';
   details.metaDescription = {
     present: !!metaDesc,
     length: metaDesc.length,
@@ -161,8 +219,11 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     });
   }
 
-  // Check H1 tags
-  const h1s = $('h1').map((_, el) => $(el).text().trim()).get();
+  // Check H1 tags (ignore empty whitespace-only H1 elements)
+  const h1s = $('h1')
+    .map((_, el) => $(el).text().trim())
+    .get()
+    .filter(Boolean);
   details.h1Tags = { count: h1s.length, values: h1s };
 
   if (h1s.length === 0) {
@@ -185,8 +246,17 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     recommendations.push('Use only one H1 tag per page');
   }
 
-  // Check canonical URL
-  details.canonicalUrl = $('link[rel="canonical"]').attr('href') || null;
+  // Check canonical URL (case-insensitive & multi-token rel support)
+  const canonicalEl = $('link[rel]')
+    .toArray()
+    .find((el) =>
+      ($(el).attr('rel') || '')
+        .toLowerCase()
+        .split(/\s+/)
+        .includes('canonical'),
+    );
+  const canonicalHref = canonicalEl ? ($(canonicalEl).attr('href') || '').trim() : '';
+  details.canonicalUrl = canonicalHref || null;
   if (!details.canonicalUrl) {
     score -= 3;
     issues.push({
@@ -198,8 +268,11 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     recommendations.push('Add canonical URL to specify preferred page version');
   }
 
-  // Check mobile viewport
-  const viewport = $('meta[name="viewport"]').attr('content');
+  // Check mobile viewport (case-insensitive name, requires non-empty content)
+  const viewportEl = $('meta[name]')
+    .toArray()
+    .find((el) => ($(el).attr('name') || '').trim().toLowerCase() === 'viewport');
+  const viewport = viewportEl ? ($(viewportEl).attr('content') || '').trim() : '';
   details.mobileViewport = !!viewport;
   if (!viewport) {
     score -= 10;
@@ -236,25 +309,39 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     recommendations.push('Add descriptive alt text to all images');
   }
 
-  // Check links
+  // Check links (HTTP/HTTPS only; compare normalized hostnames)
   $('a[href]').each((_, el) => {
-    const href = $(el).attr('href') || '';
-    if (href.startsWith('http') && !href.includes(domain)) {
-      details.externalLinks++;
-    } else if (href.startsWith('/') || href.startsWith('#') || href.includes(domain)) {
+    const href = ($(el).attr('href') || '').trim();
+    if (!href) return;
+    if (href.startsWith('#')) {
       details.internalLinks++;
+      return;
+    }
+    const parsedLink = parseHttpUrl(href, finalUrl);
+    if (!parsedLink) return;
+    const linkHost = stripWww(parsedLink.hostname);
+    if (linkHost === normalizedFinalHost || linkHost.endsWith(`.${normalizedFinalHost}`)) {
+      details.internalLinks++;
+    } else {
+      details.externalLinks++;
     }
   });
 
-  // Check structured data
-  const ldJsonScripts = $('script[type="application/ld+json"]');
-  ldJsonScripts.each((_, el) => {
+  // Check structured data (case-insensitive MIME type, handles parameters & arrays)
+  $('script[type]').each((_, el) => {
+    const typeAttr = ($(el).attr('type') || '').split(';', 1)[0].trim().toLowerCase();
+    if (typeAttr !== 'application/ld+json') return;
     try {
-      const data = JSON.parse($(el).html() || '');
-      const type = data['@type'] || (Array.isArray(data['@graph']) ? 'Graph' : 'Unknown');
-      details.structuredData.types.push(type);
-      details.structuredData.present = true;
-    } catch {}
+      const data: unknown = JSON.parse($(el).html() || '');
+      if (!data || typeof data !== 'object') return;
+      const types = extractJsonLdTypes(data);
+      if (types.length > 0) {
+        details.structuredData.types.push(...types);
+        details.structuredData.present = true;
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
   });
 
   if (!details.structuredData.present) {
@@ -270,8 +357,11 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
 
   // Check Open Graph
   const ogTags: string[] = [];
-  $('meta[property^="og:"]').each((_, el) => {
-    ogTags.push($(el).attr('property') || '');
+  $('meta[property]').each((_, el) => {
+    const prop = ($(el).attr('property') || '').trim();
+    if (prop.toLowerCase().startsWith('og:')) {
+      ogTags.push(prop);
+    }
   });
   details.openGraph = { present: ogTags.length > 0, tags: ogTags };
 
@@ -286,19 +376,26 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
     recommendations.push('Add Open Graph meta tags for social sharing');
   }
 
-  // Check robots.txt
+  // Check robots.txt via shared bounded fetcher
+  const robotsUrl = new URL('/robots.txt', finalUrl).href;
+  details.robotsTxt.url = robotsUrl;
   try {
-    const robotsUrl = `https://${domain}/robots.txt`;
-    const robotsResponse = await fetch(robotsUrl);
+    const robotsResponse = await fetchResource(robotsUrl, {
+      ...options,
+      accept: 'text/plain,*/*;q=0.8',
+      throwOnHttpError: false,
+    });
     if (robotsResponse.ok) {
-      const robotsTxt = await robotsResponse.text();
+      const robotsTxt = robotsResponse.text;
       details.robotsTxt.present = true;
-      details.robotsTxt.url = robotsUrl;
-      
-      if (robotsTxt.includes('Disallow: /')) {
+      details.robotsTxt.url = robotsResponse.finalUrl;
+
+      const hasDisallow = /^\s*disallow:\s*\//im.test(robotsTxt);
+      const hasAllow = /^\s*allow:\s*\S/im.test(robotsTxt);
+      if (hasDisallow) {
         details.robotsTxt.issues.push('Blocking some paths');
       }
-      if (robotsTxt.toLowerCase().includes('disallow: /') && !robotsTxt.includes('Allow:')) {
+      if (hasDisallow && !hasAllow) {
         issues.push({
           severity: 'info',
           category: 'Crawlability',
@@ -315,38 +412,53 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
       });
       recommendations.push('Create a robots.txt file with sitemap reference');
     }
-  } catch {}
+  } catch {
+    // Network/timeout errors on optional robots.txt probe are non-fatal
+  }
 
-  // Check sitemap
-  try {
-    const sitemapUrls = [
-      `https://${domain}/sitemap.xml`,
-      `https://${domain}/sitemap_index.xml`,
-    ];
-    
-    for (const sitemapUrl of sitemapUrls) {
-      try {
-        const sitemapResponse = await fetch(sitemapUrl);
-        if (sitemapResponse.ok) {
-          const sitemapContent = await sitemapResponse.text();
-          const urlCount = (sitemapContent.match(/<url>/g) || []).length;
-          details.sitemap = { present: true, url: sitemapUrl, entriesCount: urlCount };
+  // Check sitemap via shared bounded fetcher
+  const sitemapUrls = [
+    new URL('/sitemap.xml', finalUrl).href,
+    new URL('/sitemap_index.xml', finalUrl).href,
+  ];
+
+  for (const sitemapUrl of sitemapUrls) {
+    try {
+      const sitemapResponse = await fetchResource(sitemapUrl, {
+        ...options,
+        accept: 'application/xml,text/xml,*/*;q=0.8',
+        throwOnHttpError: false,
+      });
+      if (sitemapResponse.ok) {
+        const sitemapContent = sitemapResponse.text;
+        const isXmlSitemap = /<(?:[\w-]+:)?(?:urlset|sitemapindex|url|sitemap)\b/i.test(
+          sitemapContent,
+        );
+        if (isXmlSitemap) {
+          const entryMatches = sitemapContent.match(/<(?:[\w-]+:)?(?:url|sitemap)\b[^>]*>/gi);
+          details.sitemap = {
+            present: true,
+            url: sitemapResponse.finalUrl,
+            entriesCount: entryMatches ? entryMatches.length : 0,
+          };
           break;
         }
-      } catch {}
+      }
+    } catch {
+      // Try next candidate sitemap URL
     }
-    
-    if (!details.sitemap.present) {
-      score -= 5;
-      issues.push({
-        severity: 'warning',
-        category: 'Crawlability',
-        message: 'No sitemap.xml found',
-        impact: 'Search engines may miss some pages',
-      });
-      recommendations.push('Create and submit XML sitemap to search engines');
-    }
-  } catch {}
+  }
+
+  if (!details.sitemap.present) {
+    score -= 5;
+    issues.push({
+      severity: 'warning',
+      category: 'Crawlability',
+      message: 'No sitemap.xml found',
+      impact: 'Search engines may miss some pages',
+    });
+    recommendations.push('Create and submit XML sitemap to search engines');
+  }
 
   // Check page load time
   if (details.loadTime > 3000) {
@@ -373,7 +485,7 @@ export async function assessTechnicalSEO(inputUrl: string): Promise<AssessmentRe
   score = Math.max(0, Math.min(100, score));
 
   return {
-    url,
+    url: finalUrl,
     timestamp: new Date().toISOString(),
     score,
     grade: calculateGrade(score),
