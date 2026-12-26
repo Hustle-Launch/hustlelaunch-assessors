@@ -124,6 +124,20 @@ describe('technical-seo-assessor (offline)', () => {
     expect(res.grade).toBe('F');
     expect(res.issues[0]?.message).toBe('Failed to fetch page: HTTP 500 Server Error');
   });
+
+  test('detects top-level <title> when <head> tag is omitted while still ignoring <svg><title>', async () => {
+    const html = `<html><title>Implicit Head Document Title for SEO Test</title><body><svg><title>Icon</title></svg><h1>Hi</h1></body></html>`;
+    const res = await assessTechnicalSEO('https://example.com', {
+      fetchImpl: mockRoutes({
+        'https://example.com': () => new Response(html, { status: 200 }),
+      }),
+    });
+    expect(res.details.title).toEqual({
+      present: true,
+      length: 41,
+      value: 'Implicit Head Document Title for SEO Test',
+    });
+  });
 });
 
 describe('local-seo-assessor (offline)', () => {

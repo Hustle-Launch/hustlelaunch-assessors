@@ -1,5 +1,5 @@
 import { writeFile } from 'node:fs/promises';
-import * as cheerio from 'cheerio';
+import * as cheerio from 'cheerio/slim';
 
 export type OutputFormat = 'json' | 'pretty';
 

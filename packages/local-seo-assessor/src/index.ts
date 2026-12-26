@@ -93,6 +93,7 @@ const CONTACT_RE = /contact/i;
 const FLAG_IN_HEAD = 1 << 0;
 const FLAG_IN_BODY = 1 << 1;
 const FLAG_IN_HIDDEN = 1 << 2;
+const FLAG_IN_SVG = 1 << 3;
 
 function matchReviewDomain(hostname: string): string | undefined {
   const host = hostname.toLowerCase();
@@ -139,6 +140,8 @@ function scanLocalSeoDom(
   let schemaName: string | undefined;
   let foundHeadTitle = false;
   let headTitle: string | undefined;
+  let foundFallbackTitle = false;
+  let fallbackTitle: string | undefined;
   let schemaStreetAddress: string | undefined;
   let hasMapsIframe = false;
 
@@ -209,9 +212,18 @@ function scanLocalSeoDom(
         break;
       }
       case 'title': {
-        if (needBusinessName && !foundHeadTitle && (flags & FLAG_IN_HEAD) !== 0) {
-          foundHeadTitle = true;
-          headTitle = getNodeText(node).split('|')[0]?.trim();
+        if (needBusinessName) {
+          if (!foundHeadTitle && (flags & FLAG_IN_HEAD) !== 0) {
+            foundHeadTitle = true;
+            headTitle = getNodeText(node).split('|')[0]?.trim();
+          } else if (
+            !foundHeadTitle &&
+            !foundFallbackTitle &&
+            (flags & (FLAG_IN_BODY | FLAG_IN_SVG)) === 0
+          ) {
+            foundFallbackTitle = true;
+            fallbackTitle = getNodeText(node).split('|')[0]?.trim();
+          }
         }
         break;
       }
@@ -300,6 +312,7 @@ function scanLocalSeoDom(
       let childFlags = flags;
       if (tag === 'head') childFlags |= FLAG_IN_HEAD;
       if (tag === 'body') childFlags |= FLAG_IN_BODY;
+      if (tag === 'svg') childFlags |= FLAG_IN_SVG;
       if (tag === 'script' || tag === 'style' || tag === 'noscript') childFlags |= FLAG_IN_HIDDEN;
 
       for (let i = children.length - 1; i >= 0; i--) {
@@ -313,7 +326,7 @@ function scanLocalSeoDom(
     pageText: (hasBody ? bodyTextParts : fallbackTextParts).join(''),
     ogSiteName,
     schemaName,
-    headTitle,
+    headTitle: foundHeadTitle ? headTitle : fallbackTitle,
     schemaStreetAddress,
     hasMapsIframe,
   };

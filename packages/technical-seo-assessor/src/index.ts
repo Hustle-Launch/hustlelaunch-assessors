@@ -37,6 +37,8 @@ export interface TechnicalSEODetails {
 const SITEMAP_ROOT_RE = /<(?:[\w-]+:)?(?:urlset|sitemapindex)\b/i;
 const SITEMAP_ENTRY_RE = /<(?:[\w-]+:)?(?:url|sitemap)\b[^>]*>/gi;
 const FLAG_IN_HEAD = 1 << 0;
+const FLAG_IN_BODY = 1 << 1;
+const FLAG_IN_SVG = 1 << 2;
 
 function stripWww(hostname: string): string {
   const lower = hostname.toLowerCase();
@@ -118,6 +120,8 @@ function scanTechnicalSeoDom(
 ): { title: string; metaDesc: string; viewport: string; h1s: string[]; ogTags: string[] } {
   let foundTitle = false;
   let title = '';
+  let foundFallbackTitle = false;
+  let fallbackTitle = '';
   let foundMetaDesc = false;
   let metaDesc = '';
   let foundViewport = false;
@@ -160,6 +164,13 @@ function scanTechnicalSeoDom(
         if (!foundTitle && (flags & FLAG_IN_HEAD) !== 0) {
           foundTitle = true;
           title = getNodeText(node).trim();
+        } else if (
+          !foundTitle &&
+          !foundFallbackTitle &&
+          (flags & (FLAG_IN_BODY | FLAG_IN_SVG)) === 0
+        ) {
+          foundFallbackTitle = true;
+          fallbackTitle = getNodeText(node).trim();
         }
         break;
       }
@@ -255,7 +266,10 @@ function scanTechnicalSeoDom(
 
     const children = node.children;
     if (children && children.length > 0 && tag !== 'script' && tag !== 'style') {
-      const childFlags = tag === 'head' ? flags | FLAG_IN_HEAD : flags;
+      let childFlags = flags;
+      if (tag === 'head') childFlags |= FLAG_IN_HEAD;
+      if (tag === 'body') childFlags |= FLAG_IN_BODY;
+      if (tag === 'svg') childFlags |= FLAG_IN_SVG;
       for (let i = children.length - 1; i >= 0; i--) {
         nodeStack.push(children[i]);
         flagStack.push(childFlags);
@@ -263,7 +277,7 @@ function scanTechnicalSeoDom(
     }
   }
 
-  return { title, metaDesc, viewport, h1s, ogTags };
+  return { title: foundTitle ? title : fallbackTitle, metaDesc, viewport, h1s, ogTags };
 }
 
 export async function assessTechnicalSEO(
