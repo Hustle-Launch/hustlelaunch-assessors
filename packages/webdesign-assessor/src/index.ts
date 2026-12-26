@@ -1,11 +1,15 @@
 import {
   AssessmentResult,
   AssessorOptions,
+  DomNode,
   Issue,
   normalizeUrl,
   fetchPage,
   parseHtml,
-  extractVisibleText,
+  getRootNode,
+  getNodeText,
+  hasClassToken,
+  isDomElement,
   calculateGrade,
   formatErrorMessage,
 } from '@hustlelaunch/assessor-shared';
@@ -63,6 +67,336 @@ export interface WebDesignDetails {
 
 const NON_LABELED_INPUT_TYPES = new Set(['hidden', 'submit', 'button', 'reset', 'image']);
 const PHONE_CONTACT_REGEX = /(?<!\d)\d{3}[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/;
+const CTA_KEYWORDS = [
+  'get started',
+  'sign up',
+  'buy',
+  'contact',
+  'call',
+  'book',
+  'schedule',
+  'free',
+  'try',
+  'demo',
+];
+const TRUST_PATTERNS = [
+  'testimonial',
+  'review',
+  'client',
+  'partner',
+  'trusted',
+  'certified',
+  'award',
+  'guarantee',
+];
+
+const LANDMARK_TAGS = new Set(['main', 'nav', 'header', 'footer']);
+const LANDMARK_ROLES = new Set(['main', 'navigation', 'banner', 'contentinfo']);
+
+// Bitmask flags for ancestor state carried during single-pass DOM traversal
+const FLAG_IN_PICTURE = 1 << 0;
+const FLAG_IN_LABEL = 1 << 1;
+const FLAG_IN_HEADER = 1 << 2;
+const FLAG_IN_NAV = 1 << 3;
+const FLAG_IN_FOOTER = 1 << 4;
+const FLAG_IN_BODY = 1 << 5;
+const FLAG_IN_HIDDEN = 1 << 6;
+const FLAG_IN_HERO = 1 << 7;
+
+function scanWebDesignDom(root: DomNode | undefined, details: WebDesignDetails): string {
+  if (!root) return '';
+
+  let foundViewport = false;
+  let foundHtml = false;
+  let hasBody = false;
+  let seenFirstSection = false;
+  let firstSectionNode: DomNode | undefined;
+
+  const labelForIds = new Set<string>();
+  const pendingInputIds: string[] = [];
+  const heroTextParts: string[] = [];
+  const bodyTextParts: string[] = [];
+  const fallbackTextParts: string[] = [];
+
+  // Parallel stacks avoid per-node wrapper object allocations
+  const nodeStack: DomNode[] = [root];
+  const flagStack: number[] = [0];
+
+  while (nodeStack.length > 0) {
+    const node = nodeStack.pop()!;
+    const flags = flagStack.pop()!;
+
+    if (node.type === 'text') {
+      const data = node.data;
+      if (data && (flags & FLAG_IN_HIDDEN) === 0) {
+        if ((flags & FLAG_IN_BODY) !== 0) {
+          bodyTextParts.push(data);
+        } else if (!hasBody) {
+          fallbackTextParts.push(data);
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'comment') {
+      continue;
+    }
+
+    if (!isDomElement(node)) {
+      const children = node.children;
+      if (children && children.length > 0) {
+        for (let i = children.length - 1; i >= 0; i--) {
+          nodeStack.push(children[i]);
+          flagStack.push(flags);
+        }
+      }
+      continue;
+    }
+
+    const tag = node.name;
+    const attribs = node.attribs;
+    const cls = attribs.class;
+    const role = attribs.role;
+    const id = attribs.id;
+
+    if (attribs.style !== undefined) {
+      details.performance.inlineStyles++;
+    }
+
+    const isNav =
+      tag === 'nav' ||
+      role === 'navigation' ||
+      hasClassToken(cls, 'nav') ||
+      hasClassToken(cls, 'navigation') ||
+      id === 'nav' ||
+      id === 'navigation';
+    if (isNav) {
+      details.navigation.hasMainNav = true;
+    }
+
+    const isFooter =
+      tag === 'footer' ||
+      role === 'contentinfo' ||
+      hasClassToken(cls, 'footer') ||
+      id === 'footer';
+    if (isFooter) {
+      details.navigation.hasFooter = true;
+    }
+
+    if (LANDMARK_TAGS.has(tag) || (role !== undefined && LANDMARK_ROLES.has(role))) {
+      details.accessibility.ariaLandmarks++;
+    }
+
+    const hasHeroOrBannerClass =
+      cls !== undefined && (cls.includes('hero') || cls.includes('banner'));
+    if (
+      !details.visualHierarchy.hasHero &&
+      (hasHeroOrBannerClass || (cls !== undefined && cls.includes('jumbotron')))
+    ) {
+      details.visualHierarchy.hasHero = true;
+    }
+
+    const isHeroAreaNode = tag === 'header' || hasHeroOrBannerClass;
+    if (isHeroAreaNode && (flags & FLAG_IN_HERO) === 0) {
+      heroTextParts.push(getNodeText(node));
+    }
+
+    if (!details.accessibility.hasSkipLink) {
+      if (
+        (tag === 'a' && (attribs.href === '#main' || attribs.href === '#content')) ||
+        hasClassToken(cls, 'skip-link') ||
+        hasClassToken(cls, 'skip-to-content')
+      ) {
+        details.accessibility.hasSkipLink = true;
+      }
+    }
+
+    if (!details.navigation.hasBreadcrumbs) {
+      if (
+        (cls !== undefined && cls.includes('breadcrumb')) ||
+        attribs['aria-label'] === 'breadcrumb'
+      ) {
+        details.navigation.hasBreadcrumbs = true;
+      }
+    }
+
+    if (!details.navigation.hasSearch) {
+      if (
+        (tag === 'input' && attribs.type === 'search') ||
+        (cls !== undefined && cls.includes('search')) ||
+        role === 'search'
+      ) {
+        details.navigation.hasSearch = true;
+      }
+    }
+
+    const isButtonOrLinkBtn =
+      tag === 'button' ||
+      (tag === 'a' && hasClassToken(cls, 'btn')) ||
+      hasClassToken(cls, 'button');
+
+    if (!details.mobile.touchFriendly && (isButtonOrLinkBtn || role === 'button')) {
+      details.mobile.touchFriendly = true;
+    }
+
+    if (isButtonOrLinkBtn || (cls !== undefined && cls.includes('cta'))) {
+      const text = getNodeText(node).toLowerCase();
+      if (CTA_KEYWORDS.some((kw) => text.includes(kw))) {
+        details.conversion.ctaButtons++;
+      }
+    }
+
+    switch (tag) {
+      case 'html': {
+        if (!foundHtml) {
+          foundHtml = true;
+          details.accessibility.hasLangAttr = Boolean(attribs.lang?.trim());
+        }
+        break;
+      }
+      case 'body': {
+        hasBody = true;
+        break;
+      }
+      case 'meta': {
+        if (!foundViewport && attribs.name !== undefined) {
+          if (attribs.name.trim().toLowerCase() === 'viewport') {
+            foundViewport = true;
+            const viewportContent = (attribs.content || '').trim();
+            details.mobile.hasViewport = viewportContent.length > 0;
+            details.mobile.viewportContent = viewportContent || null;
+          }
+        }
+        break;
+      }
+      case 'img': {
+        details.performance.images++;
+        details.accessibility.altTexts.total++;
+        if (attribs.alt !== undefined) {
+          details.accessibility.altTexts.withAlt++;
+        }
+        if (
+          !details.mobile.responsiveImages &&
+          (attribs.srcset || attribs.sizes || (flags & FLAG_IN_PICTURE) !== 0)
+        ) {
+          details.mobile.responsiveImages = true;
+        }
+        if (attribs.loading === 'lazy') {
+          details.performance.lazyLoadedImages++;
+        }
+        break;
+      }
+      case 'script': {
+        if (attribs.src !== undefined) {
+          details.performance.externalScripts++;
+        } else {
+          details.performance.inlineScripts++;
+        }
+        break;
+      }
+      case 'link': {
+        if (attribs.rel === 'stylesheet') {
+          details.performance.externalStyles++;
+        }
+        break;
+      }
+      case 'label': {
+        if (attribs.for) {
+          labelForIds.add(attribs.for);
+        }
+        break;
+      }
+      case 'input':
+      case 'select':
+      case 'textarea': {
+        const type = (attribs.type || '').trim().toLowerCase();
+        if (!NON_LABELED_INPUT_TYPES.has(type)) {
+          details.accessibility.formLabels.total++;
+          const hasWrappedLabel = (flags & FLAG_IN_LABEL) !== 0;
+          const hasAriaLabel =
+            Boolean(attribs['aria-label']?.trim()) ||
+            Boolean(attribs['aria-labelledby']?.trim());
+          const hasPlaceholder = Boolean(attribs.placeholder?.trim());
+          if (hasWrappedLabel || hasAriaLabel || hasPlaceholder) {
+            details.accessibility.formLabels.labeled++;
+          } else if (id) {
+            pendingInputIds.push(id);
+          }
+        }
+        break;
+      }
+      case 'form': {
+        details.conversion.forms++;
+        break;
+      }
+      case 'section': {
+        if (!seenFirstSection) {
+          seenFirstSection = true;
+          firstSectionNode = node;
+        }
+        break;
+      }
+      case 'h1': {
+        details.visualHierarchy.headingStructure.h1++;
+        if ((flags & FLAG_IN_HEADER) !== 0) {
+          details.visualHierarchy.hasHero = true;
+        }
+        break;
+      }
+      case 'h2': {
+        details.visualHierarchy.headingStructure.h2++;
+        break;
+      }
+      case 'h3': {
+        details.visualHierarchy.headingStructure.h3++;
+        break;
+      }
+      case 'h4': {
+        details.visualHierarchy.headingStructure.h4++;
+        break;
+      }
+      case 'a': {
+        if ((flags & FLAG_IN_NAV) !== 0) {
+          details.navigation.navLinks++;
+        }
+        if ((flags & FLAG_IN_FOOTER) !== 0) {
+          details.navigation.footerLinks++;
+        }
+        break;
+      }
+    }
+
+    const children = node.children;
+    if (children && children.length > 0) {
+      let childFlags = flags & ~FLAG_IN_PICTURE;
+      if (tag === 'picture') childFlags |= FLAG_IN_PICTURE;
+      if (tag === 'label') childFlags |= FLAG_IN_LABEL;
+      if (tag === 'header') childFlags |= FLAG_IN_HEADER;
+      if (isNav) childFlags |= FLAG_IN_NAV;
+      if (isFooter) childFlags |= FLAG_IN_FOOTER;
+      if (tag === 'body') childFlags |= FLAG_IN_BODY;
+      if (tag === 'script' || tag === 'style' || tag === 'noscript') childFlags |= FLAG_IN_HIDDEN;
+      if (isHeroAreaNode) childFlags |= FLAG_IN_HERO;
+
+      for (let i = children.length - 1; i >= 0; i--) {
+        nodeStack.push(children[i]);
+        flagStack.push(childFlags);
+      }
+    }
+  }
+
+  for (let i = 0; i < pendingInputIds.length; i++) {
+    if (labelForIds.has(pendingInputIds[i])) {
+      details.accessibility.formLabels.labeled++;
+    }
+  }
+
+  const firstSectionText = firstSectionNode ? getNodeText(firstSectionNode) : '';
+  const heroArea = `${heroTextParts.join('')} ${firstSectionText}`.toLowerCase();
+  details.conversion.aboveFoldCta = CTA_KEYWORDS.some((kw) => heroArea.includes(kw));
+
+  return (hasBody ? bodyTextParts : fallbackTextParts).join('');
+}
 
 export async function assessWebDesign(
   inputUrl: string,
@@ -153,15 +487,14 @@ export async function assessWebDesign(
     };
   }
 
-  // ==================== MOBILE RESPONSIVENESS ====================
+  // Single-pass DOM scan for mobile, performance, accessibility, conversion, hierarchy, navigation
+  const pageText = scanWebDesignDom(getRootNode($), details);
+  const lowerPageText = pageText.toLowerCase();
 
-  // Check viewport (case-insensitive name, requires non-empty content)
-  const viewportEl = $('meta[name]')
-    .toArray()
-    .find((el) => ($(el).attr('name') || '').trim().toLowerCase() === 'viewport');
-  const viewportContent = viewportEl ? ($(viewportEl).attr('content') || '').trim() : '';
-  details.mobile.hasViewport = viewportContent.length > 0;
-  details.mobile.viewportContent = viewportContent || null;
+  // Check for media queries directly in raw HTML (avoids duplicating html string)
+  details.mobile.mediaQueries = html.includes('@media');
+
+  // ==================== MOBILE RESPONSIVENESS ====================
 
   if (!details.mobile.hasViewport) {
     score -= 15;
@@ -176,23 +509,6 @@ export async function assessWebDesign(
     );
   }
 
-  // Check for responsive images
-  const images = $('img');
-  details.performance.images = images.length;
-  images.each((_, el) => {
-    const $img = $(el);
-    if ($img.attr('srcset') || $img.attr('sizes') || $img.parent('picture').length) {
-      details.mobile.responsiveImages = true;
-    }
-    if ($img.attr('loading') === 'lazy') {
-      details.performance.lazyLoadedImages++;
-    }
-  });
-
-  // Check for media queries in styles
-  const styleContent = $('style').text() + html;
-  details.mobile.mediaQueries = styleContent.includes('@media');
-
   if (!details.mobile.responsiveImages && details.performance.images > 5) {
     score -= 5;
     issues.push({
@@ -204,16 +520,7 @@ export async function assessWebDesign(
     recommendations.push('Use srcset and sizes attributes for responsive images');
   }
 
-  // Check touch-friendly elements
-  const buttons = $('button, [role="button"], a.btn, .button');
-  details.mobile.touchFriendly = buttons.length > 0;
-
   // ==================== PERFORMANCE ====================
-
-  details.performance.inlineStyles = $('[style]').length;
-  details.performance.inlineScripts = $('script:not([src])').length;
-  details.performance.externalScripts = $('script[src]').length;
-  details.performance.externalStyles = $('link[rel="stylesheet"]').length;
 
   if (details.performance.loadTimeMs > 3000) {
     score -= 15;
@@ -245,7 +552,6 @@ export async function assessWebDesign(
     });
   }
 
-  // Check lazy loading
   if (details.performance.images > 5 && details.performance.lazyLoadedImages === 0) {
     score -= 5;
     issues.push({
@@ -259,8 +565,6 @@ export async function assessWebDesign(
 
   // ==================== ACCESSIBILITY ====================
 
-  // Lang attribute (must be non-empty after trimming)
-  details.accessibility.hasLangAttr = Boolean($('html').attr('lang')?.trim());
   if (!details.accessibility.hasLangAttr) {
     score -= 5;
     issues.push({
@@ -271,38 +575,6 @@ export async function assessWebDesign(
     });
     recommendations.push('Add lang="en" (or appropriate language) to <html> tag');
   }
-
-  // Skip link
-  details.accessibility.hasSkipLink =
-    $('a[href="#main"], a[href="#content"], .skip-link, .skip-to-content').length > 0;
-
-  // Form labels (pre-collect label[for] IDs into a Set to avoid CSS selector injection)
-  const labelForIds = new Set<string>();
-  $('label[for]').each((_, el) => {
-    const targetId = $(el).attr('for');
-    if (targetId) {
-      labelForIds.add(targetId);
-    }
-  });
-
-  $('input, select, textarea').each((_, el) => {
-    const $input = $(el);
-    const type = ($input.attr('type') || '').trim().toLowerCase();
-    if (NON_LABELED_INPUT_TYPES.has(type)) return;
-
-    details.accessibility.formLabels.total++;
-    const id = $input.attr('id');
-    const hasForLabel = Boolean(id && labelForIds.has(id));
-    const hasWrappedLabel = $input.closest('label').length > 0;
-    const hasAriaLabel =
-      Boolean($input.attr('aria-label')?.trim()) ||
-      Boolean($input.attr('aria-labelledby')?.trim());
-    const hasPlaceholder = Boolean($input.attr('placeholder')?.trim());
-
-    if (hasForLabel || hasWrappedLabel || hasAriaLabel || hasPlaceholder) {
-      details.accessibility.formLabels.labeled++;
-    }
-  });
 
   if (
     details.accessibility.formLabels.total > 0 &&
@@ -320,14 +592,6 @@ export async function assessWebDesign(
     recommendations.push('Add labels to all form inputs');
   }
 
-  // Alt texts
-  images.each((_, el) => {
-    details.accessibility.altTexts.total++;
-    if ($(el).attr('alt') !== undefined) {
-      details.accessibility.altTexts.withAlt++;
-    }
-  });
-
   if (
     details.accessibility.altTexts.total > 0 &&
     details.accessibility.altTexts.withAlt < details.accessibility.altTexts.total
@@ -344,39 +608,7 @@ export async function assessWebDesign(
     recommendations.push('Add descriptive alt text to all images');
   }
 
-  // ARIA landmarks
-  details.accessibility.ariaLandmarks = $(
-    '[role="main"], [role="navigation"], [role="banner"], [role="contentinfo"], main, nav, header, footer',
-  ).length;
-
   // ==================== CONVERSION ELEMENTS ====================
-
-  // CTA buttons
-  const ctaKeywords = [
-    'get started',
-    'sign up',
-    'buy',
-    'contact',
-    'call',
-    'book',
-    'schedule',
-    'free',
-    'try',
-    'demo',
-  ];
-  $('button, a.btn, .button, [class*="cta"]').each((_, el) => {
-    const text = $(el).text().toLowerCase();
-    if (ctaKeywords.some((kw) => text.includes(kw))) {
-      details.conversion.ctaButtons++;
-    }
-  });
-
-  // Forms
-  details.conversion.forms = $('form').length;
-
-  // Above fold CTA (standard selectors only, replacing jQuery-only section:first)
-  const heroArea = `${$('header, [class*="hero"], [class*="banner"]').text()} ${$('section').first().text()}`.toLowerCase();
-  details.conversion.aboveFoldCta = ctaKeywords.some((kw) => heroArea.includes(kw));
 
   if (details.conversion.ctaButtons === 0) {
     score -= 10;
@@ -401,25 +633,13 @@ export async function assessWebDesign(
   }
 
   // Contact info (visible text only, digit-bounded phone match)
-  const pageText = extractVisibleText($);
-  const lowerPageText = pageText.toLowerCase();
   details.conversion.contactInfo =
     PHONE_CONTACT_REGEX.test(pageText) || lowerPageText.includes('contact');
 
   // Trust elements
-  const trustPatterns = [
-    'testimonial',
-    'review',
-    'client',
-    'partner',
-    'trusted',
-    'certified',
-    'award',
-    'guarantee',
-  ];
-  trustPatterns.forEach((p) => {
-    if (lowerPageText.includes(p)) details.conversion.trustElements++;
-  });
+  for (let i = 0; i < TRUST_PATTERNS.length; i++) {
+    if (lowerPageText.includes(TRUST_PATTERNS[i])) details.conversion.trustElements++;
+  }
 
   if (details.conversion.trustElements === 0) {
     score -= 5;
@@ -433,17 +653,6 @@ export async function assessWebDesign(
   }
 
   // ==================== VISUAL HIERARCHY ====================
-
-  details.visualHierarchy.hasHero =
-    $('[class*="hero"], [class*="banner"], [class*="jumbotron"]').length > 0 ||
-    $('header').find('h1').length > 0;
-
-  details.visualHierarchy.headingStructure = {
-    h1: $('h1').length,
-    h2: $('h2').length,
-    h3: $('h3').length,
-    h4: $('h4').length,
-  };
 
   if (details.visualHierarchy.headingStructure.h1 === 0) {
     score -= 5;
@@ -465,19 +674,6 @@ export async function assessWebDesign(
   }
 
   // ==================== NAVIGATION ====================
-
-  const nav = $('nav, [role="navigation"], .nav, .navigation, #nav, #navigation');
-  details.navigation.hasMainNav = nav.length > 0;
-  details.navigation.navLinks = nav.find('a').length;
-
-  const footer = $('footer, [role="contentinfo"], .footer, #footer');
-  details.navigation.hasFooter = footer.length > 0;
-  details.navigation.footerLinks = footer.find('a').length;
-
-  details.navigation.hasBreadcrumbs =
-    $('[class*="breadcrumb"], [aria-label="breadcrumb"]').length > 0;
-  details.navigation.hasSearch =
-    $('input[type="search"], [class*="search"], [role="search"]').length > 0;
 
   if (!details.navigation.hasMainNav) {
     score -= 10;
