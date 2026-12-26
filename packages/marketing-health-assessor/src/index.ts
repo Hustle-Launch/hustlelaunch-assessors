@@ -1,13 +1,16 @@
 import {
   AssessmentResult,
   AssessorOptions,
+  DomNode,
   Issue,
   normalizeUrl,
   fetchPage,
   parseHtml,
   parseHttpUrl,
-  hostnameMatches,
-  extractVisibleText,
+  getRootNode,
+  getNodeText,
+  hasClassToken,
+  isDomElement,
   calculateGrade,
   formatErrorMessage,
 } from '@hustlelaunch/assessor-shared';
@@ -54,16 +57,19 @@ export interface MarketingHealthDetails {
   };
 }
 
-const SOCIAL_PLATFORMS = [
-  { name: 'Facebook', domains: ['facebook.com', 'fb.com'] },
-  { name: 'Twitter/X', domains: ['twitter.com', 'x.com'] },
-  { name: 'Instagram', domains: ['instagram.com'] },
-  { name: 'LinkedIn', domains: ['linkedin.com'] },
-  { name: 'YouTube', domains: ['youtube.com', 'youtu.be'] },
-  { name: 'TikTok', domains: ['tiktok.com'] },
-  { name: 'Pinterest', domains: ['pinterest.com'] },
-  { name: 'Threads', domains: ['threads.net'] },
-];
+const SOCIAL_DOMAIN_MAP = new Map<string, string>([
+  ['facebook.com', 'Facebook'],
+  ['fb.com', 'Facebook'],
+  ['twitter.com', 'Twitter/X'],
+  ['x.com', 'Twitter/X'],
+  ['instagram.com', 'Instagram'],
+  ['linkedin.com', 'LinkedIn'],
+  ['youtube.com', 'YouTube'],
+  ['youtu.be', 'YouTube'],
+  ['tiktok.com', 'TikTok'],
+  ['pinterest.com', 'Pinterest'],
+  ['threads.net', 'Threads'],
+]);
 
 const CTA_KEYWORDS = [
   'get started',
@@ -86,8 +92,281 @@ const CTA_KEYWORDS = [
   'register',
 ];
 
+const LEAD_MAGNET_KEYWORDS = [
+  'free guide',
+  'ebook',
+  'whitepaper',
+  'checklist',
+  'template',
+  'free download',
+  'toolkit',
+];
+
+const TRACKING_SERVICES = [
+  { name: 'Hotjar', pattern: 'hotjar.com' },
+  { name: 'Mixpanel', pattern: 'mixpanel.com' },
+  { name: 'Segment', pattern: 'segment.com' },
+  { name: 'HubSpot', pattern: 'hubspot.com' },
+  { name: 'Intercom', pattern: 'intercom.io' },
+  { name: 'Drift', pattern: 'drift.com' },
+  { name: 'Crisp', pattern: 'crisp.chat' },
+];
+
+const TRUST_KEYWORDS = ['testimonial', 'review', 'client', 'customer', 'success stor'];
+const REVIEW_PATTERNS = ['star', 'rating', '★', '⭐'];
+const PRESS_INDICATORS = ['featured in', 'as seen on', 'trusted by', 'partners', 'clients include'];
+
 const BLOG_PATH_REGEX = /(?:^|\/)(?:blog|news|articles|posts|insights|resources)(?:\/|$)/i;
 const BLOG_TEXT_REGEX = /\b(?:blog|news|articles|posts|insights|resources)\b/i;
+const SHARE_BUTTON_RE = /share|addthis/i;
+const POPUP_RE = /popup|modal|overlay|lightbox|exit-intent/i;
+const FORM_EMAIL_RE = /email/i;
+const FORM_NEWSLETTER_RE = /newsletter|subscribe|signup/i;
+const UNICODE_SPACE_RE = /\s/;
+
+const FLAG_IN_BODY = 1 << 0;
+const FLAG_IN_HIDDEN = 1 << 1;
+const FLAG_IN_HERO = 1 << 2;
+
+function matchSocialPlatform(hostname: string): string | undefined {
+  const host = hostname.toLowerCase();
+  const direct = SOCIAL_DOMAIN_MAP.get(host);
+  if (direct) return direct;
+  const lastDot = host.lastIndexOf('.');
+  if (lastDot <= 0) return undefined;
+  const prevDot = host.lastIndexOf('.', lastDot - 1);
+  if (prevDot === -1) return undefined;
+  return SOCIAL_DOMAIN_MAP.get(host.slice(prevDot + 1));
+}
+
+function countWords(text: string): number {
+  let count = 0;
+  let inWord = false;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    const isSpace =
+      c === 32 ||
+      (c >= 9 && c <= 13) ||
+      (c >= 160 && UNICODE_SPACE_RE.test(text[i]));
+    if (isSpace) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      count++;
+    }
+  }
+  return count;
+}
+
+function inspectFormSubtree(formNode: DomNode): { hasEmail: boolean; hasNewsletter: boolean } {
+  let hasEmail = false;
+  let hasNewsletter = false;
+  const children = formNode.children;
+  if (!children || children.length === 0) {
+    return { hasEmail, hasNewsletter };
+  }
+
+  const stack: DomNode[] = [];
+  for (let i = children.length - 1; i >= 0; i--) {
+    stack.push(children[i]);
+  }
+
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.type === 'text' || cur.type === 'comment') {
+      const data = cur.data;
+      if (data) {
+        if (!hasEmail && FORM_EMAIL_RE.test(data)) hasEmail = true;
+        if (!hasNewsletter && FORM_NEWSLETTER_RE.test(data)) hasNewsletter = true;
+        if (hasEmail && hasNewsletter) return { hasEmail, hasNewsletter };
+      }
+      continue;
+    }
+
+    if (isDomElement(cur)) {
+      const attribs = cur.attribs;
+      for (const key in attribs) {
+        const val = attribs[key];
+        if (!hasEmail && (FORM_EMAIL_RE.test(key) || FORM_EMAIL_RE.test(val))) {
+          hasEmail = true;
+        }
+        if (!hasNewsletter && (FORM_NEWSLETTER_RE.test(key) || FORM_NEWSLETTER_RE.test(val))) {
+          hasNewsletter = true;
+        }
+        if (hasEmail && hasNewsletter) return { hasEmail, hasNewsletter };
+      }
+    }
+
+    const curChildren = cur.children;
+    if (curChildren && curChildren.length > 0) {
+      for (let i = curChildren.length - 1; i >= 0; i--) {
+        stack.push(curChildren[i]);
+      }
+    }
+  }
+
+  return { hasEmail, hasNewsletter };
+}
+
+function scanMarketingDom(
+  root: DomNode | undefined,
+  baseUrl: URL,
+  details: MarketingHealthDetails,
+): { visibleText: string; hasPricingLink: boolean } {
+  if (!root) return { visibleText: '', hasPricingLink: false };
+
+  let hasBody = false;
+  let hasPricingLink = false;
+  const baseSocialPlatform = matchSocialPlatform(baseUrl.hostname);
+  const seenSocial = new Set<string>();
+  const seenCtaTypes = new Set<string>();
+  const heroTextParts: string[] = [];
+  const bodyTextParts: string[] = [];
+  const fallbackTextParts: string[] = [];
+
+  const nodeStack: DomNode[] = [root];
+  const flagStack: number[] = [0];
+
+  while (nodeStack.length > 0) {
+    const node = nodeStack.pop()!;
+    const flags = flagStack.pop()!;
+
+    if (node.type === 'text') {
+      const data = node.data;
+      if (data && (flags & FLAG_IN_HIDDEN) === 0) {
+        if ((flags & FLAG_IN_BODY) !== 0) {
+          bodyTextParts.push(data);
+        } else if (!hasBody) {
+          fallbackTextParts.push(data);
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'comment') {
+      continue;
+    }
+
+    if (!isDomElement(node)) {
+      const children = node.children;
+      if (children && children.length > 0) {
+        for (let i = children.length - 1; i >= 0; i--) {
+          nodeStack.push(children[i]);
+          flagStack.push(flags);
+        }
+      }
+      continue;
+    }
+
+    const tag = node.name;
+    const attribs = node.attribs;
+    const cls = attribs.class;
+
+    if (tag === 'body') {
+      hasBody = true;
+    }
+
+    const isHeroAreaNode =
+      tag === 'header' || (cls !== undefined && (cls.includes('hero') || cls.includes('banner')));
+    if (isHeroAreaNode && (flags & FLAG_IN_HERO) === 0) {
+      heroTextParts.push(getNodeText(node));
+    }
+
+    const isCtaCandidate =
+      tag === 'button' ||
+      (cls !== undefined &&
+        (cls.includes('cta') || cls.includes('btn') || (tag === 'a' && hasClassToken(cls, 'button'))));
+    if (isCtaCandidate) {
+      const text = getNodeText(node).toLowerCase().trim();
+      if (text) {
+        for (let i = 0; i < CTA_KEYWORDS.length; i++) {
+          const kw = CTA_KEYWORDS[i];
+          if (text.includes(kw)) {
+            if (!seenCtaTypes.has(kw)) {
+              seenCtaTypes.add(kw);
+              details.ctas.types.push(kw);
+              details.ctas.count++;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    if (tag === 'a' && attribs.href !== undefined) {
+      const hrefAttr = attribs.href;
+      if (!hasPricingLink && hrefAttr.includes('pricing')) {
+        hasPricingLink = true;
+      }
+
+      const rawHref = hrefAttr.trim();
+      if (rawHref) {
+        if (rawHref.startsWith('#')) {
+          if (baseSocialPlatform && !seenSocial.has(baseSocialPlatform)) {
+            const parsed = parseHttpUrl(rawHref, baseUrl);
+            if (parsed) {
+              seenSocial.add(baseSocialPlatform);
+              details.socialMedia.platforms.push(baseSocialPlatform);
+              details.socialMedia.links[baseSocialPlatform] = parsed.href;
+            }
+          }
+        } else {
+          const parsed = parseHttpUrl(rawHref, baseUrl);
+          if (parsed) {
+            const platform = matchSocialPlatform(parsed.hostname);
+            if (platform && !seenSocial.has(platform)) {
+              seenSocial.add(platform);
+              details.socialMedia.platforms.push(platform);
+              details.socialMedia.links[platform] = parsed.href;
+            }
+
+            if (!details.content.hasBlog) {
+              if (
+                BLOG_PATH_REGEX.test(parsed.pathname) ||
+                BLOG_TEXT_REGEX.test(getNodeText(node).trim())
+              ) {
+                details.content.hasBlog = true;
+                details.content.blogUrl = parsed.href;
+              }
+            }
+          }
+        }
+      }
+    } else if (tag === 'form') {
+      const { hasEmail, hasNewsletter } = inspectFormSubtree(node);
+      if (hasEmail) {
+        details.emailCapture.formsFound++;
+        if (hasNewsletter) {
+          details.emailCapture.hasNewsletterSignup = true;
+        }
+      }
+    }
+
+    const children = node.children;
+    if (children && children.length > 0) {
+      let childFlags = flags;
+      if (tag === 'body') childFlags |= FLAG_IN_BODY;
+      if (tag === 'script' || tag === 'style' || tag === 'noscript') childFlags |= FLAG_IN_HIDDEN;
+      if (isHeroAreaNode) childFlags |= FLAG_IN_HERO;
+
+      for (let i = children.length - 1; i >= 0; i--) {
+        nodeStack.push(children[i]);
+        flagStack.push(childFlags);
+      }
+    }
+  }
+
+  if (heroTextParts.length > 0) {
+    const headerHero = heroTextParts.join(' ').toLowerCase();
+    details.ctas.aboveFold = CTA_KEYWORDS.some((kw) => headerHero.includes(kw));
+  }
+
+  return {
+    visibleText: (hasBody ? bodyTextParts : fallbackTextParts).join(''),
+    hasPricingLink,
+  };
+}
 
 export async function assessMarketingHealth(
   inputUrl: string,
@@ -167,33 +446,14 @@ export async function assessMarketingHealth(
     };
   }
 
-  const visibleText = extractVisibleText($);
-  const trimmedText = visibleText.trim();
+  // Single-pass DOM scan for visible text, social links, forms, CTAs, blog, pricing
+  const baseUrl = new URL(finalUrl);
+  const { visibleText, hasPricingLink } = scanMarketingDom(getRootNode($), baseUrl, details);
   const pageText = visibleText.toLowerCase();
-  details.content.wordCount = trimmedText ? trimmedText.split(/\s+/).length : 0;
+  details.content.wordCount = countWords(visibleText);
 
-  // Check social media presence (parsed HTTP/HTTPS hostnames only)
-  $('a[href]').each((_, el) => {
-    const href = $(el).attr('href') || '';
-    const parsed = parseHttpUrl(href, finalUrl);
-    if (!parsed) return;
-
-    for (const platform of SOCIAL_PLATFORMS) {
-      if (platform.domains.some((d) => hostnameMatches(parsed.hostname, d))) {
-        if (!details.socialMedia.platforms.includes(platform.name)) {
-          details.socialMedia.platforms.push(platform.name);
-          details.socialMedia.links[platform.name] = parsed.href;
-        }
-      }
-    }
-  });
-
-  // Check for share buttons
-  const lowerHtml = html.toLowerCase();
-  const shareButtonIndicators = ['share', 'addthis', 'sharethis', 'social-share', 'share-buttons'];
-  details.socialMedia.hasShareButtons = shareButtonIndicators.some((ind) =>
-    lowerHtml.includes(ind),
-  );
+  // Check for share buttons without allocating html.toLowerCase()
+  details.socialMedia.hasShareButtons = SHARE_BUTTON_RE.test(html);
 
   if (details.socialMedia.platforms.length === 0) {
     score -= 15;
@@ -215,43 +475,16 @@ export async function assessMarketingHealth(
     recommendations.push('Consider expanding to more social platforms');
   }
 
-  // Check email capture
-  const forms = $('form');
-  forms.each((_, el) => {
-    const formHtml = $(el).html()?.toLowerCase() || '';
-    const hasEmail = formHtml.includes('email') || formHtml.includes('type="email"');
-    if (hasEmail) {
-      details.emailCapture.formsFound++;
-
-      if (
-        formHtml.includes('newsletter') ||
-        formHtml.includes('subscribe') ||
-        formHtml.includes('signup')
-      ) {
-        details.emailCapture.hasNewsletterSignup = true;
-      }
-    }
-  });
-
   // Check for lead magnets
-  const leadMagnetKeywords = [
-    'free guide',
-    'ebook',
-    'whitepaper',
-    'checklist',
-    'template',
-    'free download',
-    'toolkit',
-  ];
-  leadMagnetKeywords.forEach((kw) => {
+  for (let i = 0; i < LEAD_MAGNET_KEYWORDS.length; i++) {
+    const kw = LEAD_MAGNET_KEYWORDS[i];
     if (pageText.includes(kw)) {
       details.emailCapture.leadMagnets.push(kw);
     }
-  });
+  }
 
-  // Check for popups (common implementations)
-  const popupIndicators = ['popup', 'modal', 'overlay', 'lightbox', 'exit-intent'];
-  details.emailCapture.hasPopup = popupIndicators.some((ind) => lowerHtml.includes(ind));
+  // Check for popups (common implementations) without allocating html.toLowerCase()
+  details.emailCapture.hasPopup = POPUP_RE.test(html);
 
   if (!details.emailCapture.hasNewsletterSignup && details.emailCapture.formsFound === 0) {
     score -= 15;
@@ -275,25 +508,6 @@ export async function assessMarketingHealth(
     recommendations.push('Create valuable lead magnets (guides, checklists, templates)');
   }
 
-  // Check CTAs
-  const buttons = $('button, a.btn, a.button, [class*="cta"], [class*="btn"]');
-  buttons.each((_, el) => {
-    const text = $(el).text().toLowerCase().trim();
-    const matchedCta = CTA_KEYWORDS.find((kw) => text.includes(kw));
-    if (matchedCta && !details.ctas.types.includes(matchedCta)) {
-      details.ctas.types.push(matchedCta);
-      details.ctas.count++;
-    }
-  });
-
-  // Check above fold CTA (inspect header AND hero/banner sections)
-  const headerHero = $('header, [class*="hero"], [class*="banner"]')
-    .map((_, el) => $(el).text())
-    .get()
-    .join(' ')
-    .toLowerCase();
-  details.ctas.aboveFold = CTA_KEYWORDS.some((kw) => headerHero.includes(kw));
-
   if (details.ctas.count === 0) {
     score -= 15;
     issues.push({
@@ -315,21 +529,6 @@ export async function assessMarketingHealth(
     });
     recommendations.push('Add a prominent CTA in the hero section');
   }
-
-  // Check for blog (HTTP/HTTPS links only; avoid false matches like #newsletter)
-  $('a[href]').each((_, el) => {
-    if (details.content.hasBlog) return;
-    const rawHref = ($(el).attr('href') || '').trim();
-    if (!rawHref || rawHref.startsWith('#')) return;
-    const parsed = parseHttpUrl(rawHref, finalUrl);
-    if (!parsed) return;
-
-    const text = $(el).text().trim();
-    if (BLOG_PATH_REGEX.test(parsed.pathname) || BLOG_TEXT_REGEX.test(text)) {
-      details.content.hasBlog = true;
-      details.content.blogUrl = parsed.href;
-    }
-  });
 
   if (!details.content.hasBlog) {
     score -= 10;
@@ -355,21 +554,12 @@ export async function assessMarketingHealth(
     html.includes('connect.facebook.net');
 
   // Check other tracking
-  const trackingServices = [
-    { name: 'Hotjar', pattern: 'hotjar.com' },
-    { name: 'Mixpanel', pattern: 'mixpanel.com' },
-    { name: 'Segment', pattern: 'segment.com' },
-    { name: 'HubSpot', pattern: 'hubspot.com' },
-    { name: 'Intercom', pattern: 'intercom.io' },
-    { name: 'Drift', pattern: 'drift.com' },
-    { name: 'Crisp', pattern: 'crisp.chat' },
-  ];
-
-  trackingServices.forEach((service) => {
+  for (let i = 0; i < TRACKING_SERVICES.length; i++) {
+    const service = TRACKING_SERVICES[i];
     if (html.includes(service.pattern)) {
       details.analytics.otherTracking.push(service.name);
     }
-  });
+  }
 
   if (!details.analytics.googleAnalytics) {
     score -= 10;
@@ -383,15 +573,11 @@ export async function assessMarketingHealth(
   }
 
   // Check trust elements
-  const trustKeywords = ['testimonial', 'review', 'client', 'customer', 'success stor'];
-  details.trust.testimonials = trustKeywords.some((kw) => pageText.includes(kw));
-
-  const reviewPatterns = ['star', 'rating', '★', '⭐'];
-  details.trust.reviews = reviewPatterns.some((p) => pageText.includes(p) || html.includes(p));
+  details.trust.testimonials = TRUST_KEYWORDS.some((kw) => pageText.includes(kw));
+  details.trust.reviews = REVIEW_PATTERNS.some((p) => pageText.includes(p) || html.includes(p));
 
   // Check for press/trust badges
-  const pressIndicators = ['featured in', 'as seen on', 'trusted by', 'partners', 'clients include'];
-  details.trust.pressLogos = pressIndicators.some((ind) => pageText.includes(ind));
+  details.trust.pressLogos = PRESS_INDICATORS.some((ind) => pageText.includes(ind));
 
   if (!details.trust.testimonials && !details.trust.reviews) {
     score -= 8;
@@ -407,8 +593,7 @@ export async function assessMarketingHealth(
   // Check conversion elements
   details.conversion.freeTrial =
     pageText.includes('free trial') || pageText.includes('try free');
-  details.conversion.pricing =
-    pageText.includes('pricing') || $('a[href*="pricing"]').length > 0;
+  details.conversion.pricing = pageText.includes('pricing') || hasPricingLink;
   details.conversion.demo = pageText.includes('demo') || pageText.includes('schedule');
   details.conversion.consultation =
     pageText.includes('consultation') || pageText.includes('free quote');
