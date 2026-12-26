@@ -107,16 +107,18 @@ describe('URL and HTML helpers', () => {
   });
 
   test('parseHttpUrl ignores non-http(s) links and resolves relative paths', () => {
+    const base = new URL('https://example.com/services/');
     expect(parseHttpUrl('/about', 'https://example.com/start')?.href).toBe(
       'https://example.com/about',
     );
-    expect(parseHttpUrl('blog', 'https://example.com/services/')?.href).toBe(
-      'https://example.com/services/blog',
-    );
-    expect(parseHttpUrl('mailto:info@example.com', 'https://example.com')).toBeNull();
-    expect(parseHttpUrl('tel:+15551234567', 'https://example.com')).toBeNull();
-    expect(parseHttpUrl('javascript:void(0)', 'https://example.com')).toBeNull();
-    expect(parseHttpUrl('', 'https://example.com')).toBeNull();
+    expect(parseHttpUrl('blog', base)?.href).toBe('https://example.com/services/blog');
+    expect(parseHttpUrl('123:456', base)?.href).toBe('https://example.com/services/123:456');
+    expect(parseHttpUrl('mailto:info@example.com', base)).toBeNull();
+    expect(parseHttpUrl('tel:+15551234567', base)).toBeNull();
+    expect(parseHttpUrl('javascript:void(0)', base)).toBeNull();
+    expect(parseHttpUrl('data:text/plain,hi', base)).toBeNull();
+    expect(parseHttpUrl('ftp://example.com/file', base)).toBeNull();
+    expect(parseHttpUrl('', base)).toBeNull();
   });
 
   test('hostnameMatches enforces domain boundary', () => {
@@ -128,7 +130,7 @@ describe('URL and HTML helpers', () => {
 
   test('extractVisibleText excludes script, style, and noscript without mutating DOM', () => {
     const $ = parseHtml(
-      '<html><body><style>.a{color:red}</style><script>const tel="5551234567";</script><noscript>enable js</noscript><p>Hello World</p></body></html>',
+      '<html><body><!-- ignored --><style>.a{color:red}</style><script>const tel="5551234567";</script><noscript><p>enable js</p></noscript><p>Hello <span>World</span></p></body></html>',
     );
     expect(extractVisibleText($).trim()).toBe('Hello World');
     expect($('script').length).toBe(1);

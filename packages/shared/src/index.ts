@@ -196,9 +196,110 @@ export function isRestrictedRedirectHost(hostname: string): boolean {
   return false;
 }
 
-export function parseHttpUrl(href: string, baseUrl: string): URL | null {
+export interface DomNode {
+  type: string;
+  name?: string;
+  data?: string;
+  attribs?: Record<string, string>;
+  children?: DomNode[];
+}
+
+export interface DomElement extends DomNode {
+  name: string;
+  attribs: Record<string, string>;
+  children: DomNode[];
+}
+
+export function isDomElement(node: DomNode): node is DomElement {
+  return (
+    (node.type === 'tag' || node.type === 'script' || node.type === 'style') &&
+    typeof node.name === 'string'
+  );
+}
+
+export function getRootNode($: cheerio.CheerioAPI): DomNode | undefined {
+  return $.root()[0] as unknown as DomNode | undefined;
+}
+
+export function getNodeText(node: DomNode | undefined): string {
+  if (!node) return '';
+  if (node.type === 'text') return node.data ?? '';
+  if (node.type === 'comment' || !node.children || node.children.length === 0) return '';
+  const parts: string[] = [];
+  const stack: DomNode[] = [];
+  for (let i = node.children.length - 1; i >= 0; i--) {
+    stack.push(node.children[i]);
+  }
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.type === 'text') {
+      if (cur.data) parts.push(cur.data);
+    } else if (cur.type !== 'comment' && cur.children && cur.children.length > 0) {
+      for (let i = cur.children.length - 1; i >= 0; i--) {
+        stack.push(cur.children[i]);
+      }
+    }
+  }
+  return parts.join('');
+}
+
+export function hasClassToken(classAttr: string | undefined, token: string): boolean {
+  if (!classAttr) return false;
+  const len = classAttr.length;
+  const tokLen = token.length;
+  if (tokLen === 0 || len < tokLen) return false;
+  let pos = 0;
+  while (pos <= len - tokLen) {
+    const idx = classAttr.indexOf(token, pos);
+    if (idx === -1) return false;
+    const beforeOk = idx === 0 || classAttr.charCodeAt(idx - 1) <= 32;
+    const afterIdx = idx + tokLen;
+    const afterOk = afterIdx === len || classAttr.charCodeAt(afterIdx) <= 32;
+    if (beforeOk && afterOk) return true;
+    pos = idx + 1;
+  }
+  return false;
+}
+
+function hasNonHttpSchemePrefix(href: string): boolean {
+  const len = href.length;
+  if (len < 2) return false;
+  const first = href.charCodeAt(0);
+  const isFirstLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
+  if (!isFirstLetter) return false;
+
+  for (let i = 1; i < len; i++) {
+    const c = href.charCodeAt(i);
+    if (c === 58) {
+      // ':'
+      if (i === 4) {
+        const s = href.slice(0, 4).toLowerCase();
+        return s !== 'http';
+      }
+      if (i === 5) {
+        const s = href.slice(0, 5).toLowerCase();
+        return s !== 'https';
+      }
+      return true;
+    }
+    const isSchemeChar =
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 43 ||
+      c === 45 ||
+      c === 46;
+    if (!isSchemeChar) {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function parseHttpUrl(href: string, baseUrl: string | URL): URL | null {
   const trimmed = href.trim();
   if (!trimmed || CONTROL_OR_WHITESPACE_RE.test(trimmed)) return null;
+  if (hasNonHttpSchemePrefix(trimmed)) return null;
   try {
     const parsed = new URL(trimmed, baseUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -213,7 +314,9 @@ export function parseHttpUrl(href: string, baseUrl: string): URL | null {
 export function hostnameMatches(hostname: string, targetDomain: string): boolean {
   const host = hostname.toLowerCase();
   const target = targetDomain.toLowerCase();
-  return host === target || host.endsWith(`.${target}`);
+  if (host === target) return true;
+  const diff = host.length - target.length;
+  return diff >= 1 && host.charCodeAt(diff - 1) === 46 && host.endsWith(target);
 }
 
 async function cancelBodySafely(response: Response): Promise<void> {
@@ -404,16 +507,64 @@ export function parseHtml(html: string): cheerio.CheerioAPI {
   return cheerio.load(html);
 }
 
-export function extractVisibleText($: cheerio.CheerioAPI): string {
-  const $body = $('body');
-  if ($body.length > 0) {
-    const $clone = $body.clone();
-    $clone.find('script, style, noscript').remove();
-    return $clone.text();
+function collectVisibleText(rootNodes: DomNode[], parts: string[]): void {
+  const stack: DomNode[] = [];
+  for (let i = rootNodes.length - 1; i >= 0; i--) {
+    stack.push(rootNodes[i]);
   }
-  const $root = $.root().clone();
-  $root.find('script, style, noscript').remove();
-  return $root.text();
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === 'text') {
+      if (node.data) parts.push(node.data);
+      continue;
+    }
+    if (node.type === 'script' || node.type === 'style' || node.type === 'comment') {
+      continue;
+    }
+    if (node.type === 'tag') {
+      const tag = node.name;
+      if (tag === 'script' || tag === 'style' || tag === 'noscript') {
+        continue;
+      }
+    }
+    const children = node.children;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+  }
+}
+
+function findBodyNodes(root: DomNode): DomNode[] {
+  const bodies: DomNode[] = [];
+  const stack: DomNode[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === 'tag' && node.name === 'body') {
+      bodies.push(node);
+      continue;
+    }
+    if (node.type === 'script' || node.type === 'style' || node.type === 'comment') {
+      continue;
+    }
+    const children = node.children;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+  }
+  return bodies;
+}
+
+export function extractVisibleText($: cheerio.CheerioAPI): string {
+  const root = getRootNode($);
+  if (!root) return '';
+  const bodies = findBodyNodes(root);
+  const parts: string[] = [];
+  collectVisibleText(bodies.length > 0 ? bodies : [root], parts);
+  return parts.join('');
 }
 
 export function formatOutput<TDetails>(
