@@ -1,13 +1,16 @@
 import {
   AssessmentResult,
   AssessorOptions,
+  DomNode,
   Issue,
   normalizeUrl,
   fetchPage,
   parseHtml,
   parseHttpUrl,
   hostnameMatches,
-  extractVisibleText,
+  getRootNode,
+  getNodeText,
+  isDomElement,
   calculateGrade,
   formatErrorMessage,
 } from '@hustlelaunch/assessor-shared';
@@ -74,6 +77,34 @@ function findPhysicalAddress(text: string): string | null {
   return null;
 }
 
+const SERVICE_AREA_PATTERNS = ['service area', 'serving', 'we serve', 'locations'];
+const REVIEW_DOMAIN_MAP = new Map<string, string>([
+  ['yelp.com', 'Yelp'],
+  ['facebook.com', 'Facebook'],
+  ['tripadvisor.com', 'TripAdvisor'],
+  ['bbb.org', 'BBB'],
+  ['trustpilot.com', 'Trustpilot'],
+]);
+
+const SCHEMA_NAME_RE = /"name"\s*:\s*"([^"]+)"/;
+const STREET_ADDRESS_RE = /"streetAddress"\s*:\s*"([^"]+)"/;
+const CONTACT_RE = /contact/i;
+
+const FLAG_IN_HEAD = 1 << 0;
+const FLAG_IN_BODY = 1 << 1;
+const FLAG_IN_HIDDEN = 1 << 2;
+
+function matchReviewDomain(hostname: string): string | undefined {
+  const host = hostname.toLowerCase();
+  const direct = REVIEW_DOMAIN_MAP.get(host);
+  if (direct) return direct;
+  const lastDot = host.lastIndexOf('.');
+  if (lastDot <= 0) return undefined;
+  const prevDot = host.lastIndexOf('.', lastDot - 1);
+  if (prevDot === -1) return undefined;
+  return REVIEW_DOMAIN_MAP.get(host.slice(prevDot + 1));
+}
+
 function isGoogleReviewUrl(parsed: URL): boolean {
   const host = parsed.hostname.toLowerCase();
   if (
@@ -85,6 +116,207 @@ function isGoogleReviewUrl(parsed: URL): boolean {
     return true;
   }
   return hostnameMatches(host, 'google.com') && parsed.pathname.toLowerCase().startsWith('/maps');
+}
+
+interface LocalSeoScanResult {
+  pageText: string;
+  ogSiteName: string | undefined;
+  schemaName: string | undefined;
+  headTitle: string | undefined;
+  schemaStreetAddress: string | undefined;
+  hasMapsIframe: boolean;
+}
+
+function scanLocalSeoDom(
+  root: DomNode | undefined,
+  baseUrl: URL,
+  needBusinessName: boolean,
+  details: LocalSEODetails,
+): LocalSeoScanResult {
+  let hasBody = false;
+  let foundOgSiteName = false;
+  let ogSiteName: string | undefined;
+  let schemaName: string | undefined;
+  let foundHeadTitle = false;
+  let headTitle: string | undefined;
+  let schemaStreetAddress: string | undefined;
+  let hasMapsIframe = false;
+
+  const baseIsGoogleReview = isGoogleReviewUrl(baseUrl);
+  const baseReviewPlatform = matchReviewDomain(baseUrl.hostname);
+  const seenReviewPlatforms = new Set<string>();
+  const bodyTextParts: string[] = [];
+  const fallbackTextParts: string[] = [];
+
+  if (!root) {
+    return {
+      pageText: '',
+      ogSiteName,
+      schemaName,
+      headTitle,
+      schemaStreetAddress,
+      hasMapsIframe,
+    };
+  }
+
+  const nodeStack: DomNode[] = [root];
+  const flagStack: number[] = [0];
+
+  while (nodeStack.length > 0) {
+    const node = nodeStack.pop()!;
+    const flags = flagStack.pop()!;
+
+    if (node.type === 'text') {
+      const data = node.data;
+      if (data && (flags & FLAG_IN_HIDDEN) === 0) {
+        if ((flags & FLAG_IN_BODY) !== 0) {
+          bodyTextParts.push(data);
+        } else if (!hasBody) {
+          fallbackTextParts.push(data);
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'comment') {
+      continue;
+    }
+
+    if (!isDomElement(node)) {
+      const children = node.children;
+      if (children && children.length > 0) {
+        for (let i = children.length - 1; i >= 0; i--) {
+          nodeStack.push(children[i]);
+          flagStack.push(flags);
+        }
+      }
+      continue;
+    }
+
+    const tag = node.name;
+    const attribs = node.attribs;
+
+    switch (tag) {
+      case 'body': {
+        hasBody = true;
+        break;
+      }
+      case 'meta': {
+        if (!foundOgSiteName && attribs.property === 'og:site_name') {
+          foundOgSiteName = true;
+          ogSiteName = attribs.content?.trim();
+        }
+        break;
+      }
+      case 'title': {
+        if (needBusinessName && !foundHeadTitle && (flags & FLAG_IN_HEAD) !== 0) {
+          foundHeadTitle = true;
+          headTitle = getNodeText(node).split('|')[0]?.trim();
+        }
+        break;
+      }
+      case 'script': {
+        if (attribs.type !== undefined) {
+          const typeAttr = attribs.type.split(';', 1)[0].trim().toLowerCase();
+          if (typeAttr === 'application/ld+json') {
+            const content = getNodeText(node);
+            if (content) {
+              if (
+                !details.schemaLocalBusiness &&
+                (content.includes('LocalBusiness') ||
+                  content.includes('Organization') ||
+                  content.includes('Store'))
+              ) {
+                details.schemaLocalBusiness = true;
+              }
+              if (
+                !details.hoursOfOperation &&
+                (content.includes('openingHours') ||
+                  content.includes('OpeningHoursSpecification'))
+              ) {
+                details.hoursOfOperation = true;
+              }
+              if (needBusinessName && !schemaName) {
+                const match = SCHEMA_NAME_RE.exec(content);
+                if (match) schemaName = match[1].trim();
+              }
+              if (!schemaStreetAddress) {
+                const addrMatch = STREET_ADDRESS_RE.exec(content);
+                if (addrMatch) schemaStreetAddress = addrMatch[1];
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 'iframe': {
+        if (!hasMapsIframe && attribs.src !== undefined && attribs.src.includes('maps')) {
+          hasMapsIframe = true;
+        }
+        break;
+      }
+      case 'a': {
+        const href = attribs.href;
+        if (!details.contactPage) {
+          if ((href && CONTACT_RE.test(href)) || CONTACT_RE.test(getNodeText(node))) {
+            details.contactPage = true;
+          }
+        }
+
+        if (href !== undefined) {
+          const trimmedHref = href.trim();
+          if (trimmedHref) {
+            if (trimmedHref.startsWith('#')) {
+              if (baseIsGoogleReview && !seenReviewPlatforms.has('Google')) {
+                seenReviewPlatforms.add('Google');
+                details.reviewPlatformLinks.push('Google');
+              }
+              if (baseReviewPlatform && !seenReviewPlatforms.has(baseReviewPlatform)) {
+                seenReviewPlatforms.add(baseReviewPlatform);
+                details.reviewPlatformLinks.push(baseReviewPlatform);
+              }
+            } else {
+              const parsed = parseHttpUrl(trimmedHref, baseUrl);
+              if (parsed) {
+                if (isGoogleReviewUrl(parsed) && !seenReviewPlatforms.has('Google')) {
+                  seenReviewPlatforms.add('Google');
+                  details.reviewPlatformLinks.push('Google');
+                }
+                const platform = matchReviewDomain(parsed.hostname);
+                if (platform && !seenReviewPlatforms.has(platform)) {
+                  seenReviewPlatforms.add(platform);
+                  details.reviewPlatformLinks.push(platform);
+                }
+              }
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    const children = node.children;
+    if (children && children.length > 0) {
+      let childFlags = flags;
+      if (tag === 'head') childFlags |= FLAG_IN_HEAD;
+      if (tag === 'body') childFlags |= FLAG_IN_BODY;
+      if (tag === 'script' || tag === 'style' || tag === 'noscript') childFlags |= FLAG_IN_HIDDEN;
+
+      for (let i = children.length - 1; i >= 0; i--) {
+        nodeStack.push(children[i]);
+        flagStack.push(childFlags);
+      }
+    }
+  }
+
+  return {
+    pageText: (hasBody ? bodyTextParts : fallbackTextParts).join(''),
+    ogSiteName,
+    schemaName,
+    headTitle,
+    schemaStreetAddress,
+    hasMapsIframe,
+  };
 }
 
 export async function assessLocalSEO(
@@ -138,21 +370,15 @@ export async function assessLocalSEO(
     };
   }
 
-  const ldJsonScripts = $('script[type]').filter((_, el) => {
-    const typeAttr = ($(el).attr('type') || '').split(';', 1)[0].trim().toLowerCase();
-    return typeAttr === 'application/ld+json';
-  });
+  // Single-pass DOM scan for visible text, JSON-LD, meta, maps iframe, review links, contact link
+  const baseUrl = new URL(finalUrl);
+  const { pageText, ogSiteName, schemaName, headTitle, schemaStreetAddress, hasMapsIframe } =
+    scanLocalSeoDom(getRootNode($), baseUrl, !details.businessName, details);
 
   // Try to detect business name if not provided
   if (!details.businessName) {
-    const ogSiteName = $('meta[property="og:site_name"]').attr('content')?.trim();
-    const schemaName = ldJsonScripts.text().match(/"name"\s*:\s*"([^"]+)"/)?.[1]?.trim();
-    const headTitle = $('head title').first().text().split('|')[0]?.trim();
     details.businessName = ogSiteName || schemaName || headTitle || null;
   }
-
-  // Extract visible page text (excluding script/style/noscript)
-  const pageText = extractVisibleText($);
 
   // Check for phone numbers
   const phones = pageText.match(PHONE_REGEX) || [];
@@ -174,10 +400,10 @@ export async function assessLocalSEO(
   const matchedAddress = findPhysicalAddress(pageText);
   if (matchedAddress) {
     details.address = { found: true, value: matchedAddress };
+  } else if (schemaStreetAddress) {
+    details.address = { found: true, value: schemaStreetAddress };
   } else {
-    // Try to find address in structured data
-    const addressMatch = ldJsonScripts.text().match(/"streetAddress"\s*:\s*"([^"]+)"/)
-      ?? html.match(/"streetAddress"\s*:\s*"([^"]+)"/);
+    const addressMatch = STREET_ADDRESS_RE.exec(html);
     if (addressMatch) {
       details.address = { found: true, value: addressMatch[1] };
     }
@@ -194,21 +420,6 @@ export async function assessLocalSEO(
     recommendations.push('Display your business address prominently');
   }
 
-  // Check for LocalBusiness schema
-  ldJsonScripts.each((_, el) => {
-    const content = $(el).html() || '';
-    if (
-      content.includes('LocalBusiness') ||
-      content.includes('Organization') ||
-      content.includes('Store')
-    ) {
-      details.schemaLocalBusiness = true;
-    }
-    if (content.includes('openingHours') || content.includes('OpeningHoursSpecification')) {
-      details.hoursOfOperation = true;
-    }
-  });
-
   if (!details.schemaLocalBusiness) {
     score -= 10;
     issues.push({
@@ -222,9 +433,7 @@ export async function assessLocalSEO(
 
   // Check for Google Maps embed
   details.googleMapsEmbed =
-    html.includes('google.com/maps') ||
-    html.includes('maps.google.com') ||
-    $('iframe[src*="maps"]').length > 0;
+    html.includes('google.com/maps') || html.includes('maps.google.com') || hasMapsIframe;
 
   if (!details.googleMapsEmbed) {
     score -= 5;
@@ -256,35 +465,6 @@ export async function assessLocalSEO(
     recommendations.push('Include city/region names and "near me" variations in content');
   }
 
-  // Check for review platform links (parsed HTTP/HTTPS hostnames only)
-  const reviewDomains = [
-    { name: 'Yelp', domain: 'yelp.com' },
-    { name: 'Facebook', domain: 'facebook.com' },
-    { name: 'TripAdvisor', domain: 'tripadvisor.com' },
-    { name: 'BBB', domain: 'bbb.org' },
-    { name: 'Trustpilot', domain: 'trustpilot.com' },
-  ];
-
-  $('a[href]').each((_, el) => {
-    const href = $(el).attr('href') || '';
-    const parsed = parseHttpUrl(href, finalUrl);
-    if (!parsed) return;
-
-    if (isGoogleReviewUrl(parsed)) {
-      if (!details.reviewPlatformLinks.includes('Google')) {
-        details.reviewPlatformLinks.push('Google');
-      }
-    }
-
-    for (const platform of reviewDomains) {
-      if (hostnameMatches(parsed.hostname, platform.domain)) {
-        if (!details.reviewPlatformLinks.includes(platform.name)) {
-          details.reviewPlatformLinks.push(platform.name);
-        }
-      }
-    }
-  });
-
   if (details.reviewPlatformLinks.length === 0) {
     score -= 10;
     issues.push({
@@ -295,15 +475,6 @@ export async function assessLocalSEO(
     });
     recommendations.push('Link to your Google Business Profile and other review platforms');
   }
-
-  // Check for contact page (standard case-insensitive href & anchor text check)
-  details.contactPage = $('a')
-    .toArray()
-    .some((el) => {
-      const href = ($(el).attr('href') || '').toLowerCase();
-      const text = $(el).text().toLowerCase();
-      return href.includes('contact') || text.includes('contact');
-    });
 
   if (!details.contactPage) {
     score -= 5;
@@ -345,12 +516,12 @@ export async function assessLocalSEO(
   }
 
   // Check for service areas
-  const serviceAreaPatterns = ['service area', 'serving', 'we serve', 'locations'];
-  serviceAreaPatterns.forEach((pattern) => {
+  for (let i = 0; i < SERVICE_AREA_PATTERNS.length; i++) {
+    const pattern = SERVICE_AREA_PATTERNS[i];
     if (lowerText.includes(pattern)) {
       details.serviceAreas.push(pattern);
     }
-  });
+  }
 
   // Ensure score is within bounds
   score = Math.max(0, Math.min(100, score));
