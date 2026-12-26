@@ -1,6 +1,7 @@
 import {
   AssessmentResult,
   AssessorOptions,
+  DomNode,
   Issue,
   normalizeUrl,
   extractDomain,
@@ -8,6 +9,9 @@ import {
   fetchResource,
   parseHtml,
   parseHttpUrl,
+  getRootNode,
+  getNodeText,
+  isDomElement,
   calculateGrade,
   formatErrorMessage,
 } from '@hustlelaunch/assessor-shared';
@@ -30,8 +34,48 @@ export interface TechnicalSEODetails {
   images: { total: number; withAlt: number; withoutAlt: number };
 }
 
+const SITEMAP_ROOT_RE = /<(?:[\w-]+:)?(?:urlset|sitemapindex)\b/i;
+const SITEMAP_ENTRY_RE = /<(?:[\w-]+:)?(?:url|sitemap)\b[^>]*>/gi;
+const FLAG_IN_HEAD = 1 << 0;
+
 function stripWww(hostname: string): string {
-  return hostname.toLowerCase().replace(/^www\./, '');
+  const lower = hostname.toLowerCase();
+  return lower.startsWith('www.') ? lower.slice(4) : lower;
+}
+
+function isSameOrSubdomain(host: string, target: string): boolean {
+  if (host === target) return true;
+  const diff = host.length - target.length;
+  return diff >= 1 && host.charCodeAt(diff - 1) === 46 && host.endsWith(target);
+}
+
+function hasRelToken(relAttr: string, token: string): boolean {
+  const lower = relAttr.toLowerCase();
+  const len = lower.length;
+  const tokLen = token.length;
+  let pos = 0;
+  while (pos <= len - tokLen) {
+    const idx = lower.indexOf(token, pos);
+    if (idx === -1) return false;
+    const beforeOk = idx === 0 || lower.charCodeAt(idx - 1) <= 32;
+    const afterIdx = idx + tokLen;
+    const afterOk = afterIdx === len || lower.charCodeAt(afterIdx) <= 32;
+    if (beforeOk && afterOk) return true;
+    pos = idx + 1;
+  }
+  return false;
+}
+
+function parseXmlSitemap(content: string): { valid: boolean; entriesCount: number } {
+  SITEMAP_ENTRY_RE.lastIndex = 0;
+  let entriesCount = 0;
+  while (SITEMAP_ENTRY_RE.exec(content) !== null) {
+    entriesCount++;
+  }
+  if (entriesCount > 0) {
+    return { valid: true, entriesCount };
+  }
+  return { valid: SITEMAP_ROOT_RE.test(content), entriesCount: 0 };
 }
 
 function extractJsonLdTypes(data: unknown): string[] {
@@ -66,6 +110,162 @@ function extractJsonLdTypes(data: unknown): string[] {
   return types;
 }
 
+function scanTechnicalSeoDom(
+  root: DomNode | undefined,
+  baseUrl: URL,
+  normalizedFinalHost: string,
+  details: TechnicalSEODetails,
+): { title: string; metaDesc: string; viewport: string; h1s: string[]; ogTags: string[] } {
+  let foundTitle = false;
+  let title = '';
+  let foundMetaDesc = false;
+  let metaDesc = '';
+  let foundViewport = false;
+  let viewport = '';
+  let foundCanonical = false;
+  const h1s: string[] = [];
+  const ogTags: string[] = [];
+
+  if (!root) {
+    return { title, metaDesc, viewport, h1s, ogTags };
+  }
+
+  const nodeStack: DomNode[] = [root];
+  const flagStack: number[] = [0];
+
+  while (nodeStack.length > 0) {
+    const node = nodeStack.pop()!;
+    const flags = flagStack.pop()!;
+
+    if (node.type === 'text' || node.type === 'comment') {
+      continue;
+    }
+
+    if (!isDomElement(node)) {
+      const children = node.children;
+      if (children && children.length > 0) {
+        for (let i = children.length - 1; i >= 0; i--) {
+          nodeStack.push(children[i]);
+          flagStack.push(flags);
+        }
+      }
+      continue;
+    }
+
+    const tag = node.name;
+    const attribs = node.attribs;
+
+    switch (tag) {
+      case 'title': {
+        if (!foundTitle && (flags & FLAG_IN_HEAD) !== 0) {
+          foundTitle = true;
+          title = getNodeText(node).trim();
+        }
+        break;
+      }
+      case 'meta': {
+        if (attribs.name !== undefined) {
+          const nameLower = attribs.name.trim().toLowerCase();
+          if (!foundMetaDesc && nameLower === 'description') {
+            foundMetaDesc = true;
+            metaDesc = (attribs.content || '').trim();
+          } else if (!foundViewport && nameLower === 'viewport') {
+            foundViewport = true;
+            viewport = (attribs.content || '').trim();
+          }
+        }
+        if (attribs.property !== undefined) {
+          const prop = attribs.property.trim();
+          if (
+            prop.length >= 3 &&
+            (prop.charCodeAt(0) === 111 || prop.charCodeAt(0) === 79) &&
+            (prop.charCodeAt(1) === 103 || prop.charCodeAt(1) === 71) &&
+            prop.charCodeAt(2) === 58
+          ) {
+            ogTags.push(prop);
+          }
+        }
+        break;
+      }
+      case 'h1': {
+        const text = getNodeText(node).trim();
+        if (text) h1s.push(text);
+        break;
+      }
+      case 'link': {
+        if (!foundCanonical && attribs.rel !== undefined && hasRelToken(attribs.rel, 'canonical')) {
+          foundCanonical = true;
+          const href = (attribs.href || '').trim();
+          details.canonicalUrl = href || null;
+        }
+        break;
+      }
+      case 'img': {
+        details.images.total++;
+        const alt = attribs.alt;
+        if (alt && alt.trim()) {
+          details.images.withAlt++;
+        } else {
+          details.images.withoutAlt++;
+        }
+        break;
+      }
+      case 'a': {
+        if (attribs.href !== undefined) {
+          const href = attribs.href.trim();
+          if (href) {
+            if (href.startsWith('#')) {
+              details.internalLinks++;
+            } else {
+              const parsedLink = parseHttpUrl(href, baseUrl);
+              if (parsedLink) {
+                const linkHost = stripWww(parsedLink.hostname);
+                if (isSameOrSubdomain(linkHost, normalizedFinalHost)) {
+                  details.internalLinks++;
+                } else {
+                  details.externalLinks++;
+                }
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 'script': {
+        if (attribs.type !== undefined) {
+          const typeAttr = attribs.type.split(';', 1)[0].trim().toLowerCase();
+          if (typeAttr === 'application/ld+json') {
+            try {
+              const data: unknown = JSON.parse(getNodeText(node));
+              if (data && typeof data === 'object') {
+                const types = extractJsonLdTypes(data);
+                if (types.length > 0) {
+                  details.structuredData.types.push(...types);
+                  details.structuredData.present = true;
+                }
+              }
+            } catch {
+              // Ignore malformed JSON-LD blocks
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    const children = node.children;
+    if (children && children.length > 0 && tag !== 'script' && tag !== 'style') {
+      const childFlags = tag === 'head' ? flags | FLAG_IN_HEAD : flags;
+      for (let i = children.length - 1; i >= 0; i--) {
+        nodeStack.push(children[i]);
+        flagStack.push(childFlags);
+      }
+    }
+  }
+
+  return { title, metaDesc, viewport, h1s, ogTags };
+}
+
 export async function assessTechnicalSEO(
   inputUrl: string,
   options?: AssessorOptions,
@@ -98,19 +298,19 @@ export async function assessTechnicalSEO(
   };
 
   // Fetch main page
-  let $: ReturnType<typeof parseHtml>;
+  let html: string;
   let finalUrl = url;
   try {
     const page = await fetchPage(url, options);
+    html = page.html;
     finalUrl = page.finalUrl;
     details.loadTime = page.loadTime;
-    details.contentLength = page.html.length;
+    details.contentLength = html.length;
     details.ssl = {
       secure: finalUrl.startsWith('https://'),
       protocol: finalUrl.startsWith('https://') ? 'HTTPS' : 'HTTP',
     };
     details.robotsTxt.url = new URL('/robots.txt', finalUrl).href;
-    $ = parseHtml(page.html);
   } catch (error) {
     issues.push({
       severity: 'critical',
@@ -129,7 +329,34 @@ export async function assessTechnicalSEO(
     };
   }
 
+  // Kick off optional robots.txt and primary sitemap.xml fetches concurrently while parsing HTML
+  const baseUrl = new URL(finalUrl);
+  const robotsUrl = details.robotsTxt.url;
+  const primarySitemapUrl = new URL('/sitemap.xml', baseUrl).href;
+  const fallbackSitemapUrl = new URL('/sitemap_index.xml', baseUrl).href;
+
+  const robotsPromise = fetchResource(robotsUrl, {
+    ...options,
+    accept: 'text/plain,*/*;q=0.8',
+    throwOnHttpError: false,
+  }).catch(() => null);
+
+  const primarySitemapPromise = fetchResource(primarySitemapUrl, {
+    ...options,
+    accept: 'application/xml,text/xml,*/*;q=0.8',
+    throwOnHttpError: false,
+  }).catch(() => null);
+
+  const $ = parseHtml(html);
   const normalizedFinalHost = stripWww(extractDomain(finalUrl));
+
+  // Single-pass DOM scan for title, meta description, H1s, canonical, viewport, images, links, JSON-LD, OG
+  const { title, metaDesc, viewport, h1s, ogTags } = scanTechnicalSeoDom(
+    getRootNode($),
+    baseUrl,
+    normalizedFinalHost,
+    details,
+  );
 
   // Check SSL/HTTPS
   if (!details.ssl.secure) {
@@ -144,7 +371,6 @@ export async function assessTechnicalSEO(
   }
 
   // Check title tag (prefer <head><title>, avoiding inline <svg><title>)
-  const title = $('head title').first().text().trim();
   details.title = {
     present: !!title,
     length: title.length,
@@ -181,10 +407,6 @@ export async function assessTechnicalSEO(
   }
 
   // Check meta description (case-insensitive name attribute)
-  const metaDescEl = $('meta[name]')
-    .toArray()
-    .find((el) => ($(el).attr('name') || '').trim().toLowerCase() === 'description');
-  const metaDesc = metaDescEl ? ($(metaDescEl).attr('content') || '').trim() : '';
   details.metaDescription = {
     present: !!metaDesc,
     length: metaDesc.length,
@@ -220,10 +442,6 @@ export async function assessTechnicalSEO(
   }
 
   // Check H1 tags (ignore empty whitespace-only H1 elements)
-  const h1s = $('h1')
-    .map((_, el) => $(el).text().trim())
-    .get()
-    .filter(Boolean);
   details.h1Tags = { count: h1s.length, values: h1s };
 
   if (h1s.length === 0) {
@@ -246,17 +464,7 @@ export async function assessTechnicalSEO(
     recommendations.push('Use only one H1 tag per page');
   }
 
-  // Check canonical URL (case-insensitive & multi-token rel support)
-  const canonicalEl = $('link[rel]')
-    .toArray()
-    .find((el) =>
-      ($(el).attr('rel') || '')
-        .toLowerCase()
-        .split(/\s+/)
-        .includes('canonical'),
-    );
-  const canonicalHref = canonicalEl ? ($(canonicalEl).attr('href') || '').trim() : '';
-  details.canonicalUrl = canonicalHref || null;
+  // Check canonical URL
   if (!details.canonicalUrl) {
     score -= 3;
     issues.push({
@@ -269,10 +477,6 @@ export async function assessTechnicalSEO(
   }
 
   // Check mobile viewport (case-insensitive name, requires non-empty content)
-  const viewportEl = $('meta[name]')
-    .toArray()
-    .find((el) => ($(el).attr('name') || '').trim().toLowerCase() === 'viewport');
-  const viewport = viewportEl ? ($(viewportEl).attr('content') || '').trim() : '';
   details.mobileViewport = !!viewport;
   if (!viewport) {
     score -= 10;
@@ -286,16 +490,6 @@ export async function assessTechnicalSEO(
   }
 
   // Check images
-  $('img').each((_, el) => {
-    details.images.total++;
-    const alt = $(el).attr('alt');
-    if (alt && alt.trim()) {
-      details.images.withAlt++;
-    } else {
-      details.images.withoutAlt++;
-    }
-  });
-
   if (details.images.withoutAlt > 0) {
     const ratio = details.images.withoutAlt / details.images.total;
     const penalty = Math.min(10, Math.floor(ratio * 15));
@@ -309,41 +503,7 @@ export async function assessTechnicalSEO(
     recommendations.push('Add descriptive alt text to all images');
   }
 
-  // Check links (HTTP/HTTPS only; compare normalized hostnames)
-  $('a[href]').each((_, el) => {
-    const href = ($(el).attr('href') || '').trim();
-    if (!href) return;
-    if (href.startsWith('#')) {
-      details.internalLinks++;
-      return;
-    }
-    const parsedLink = parseHttpUrl(href, finalUrl);
-    if (!parsedLink) return;
-    const linkHost = stripWww(parsedLink.hostname);
-    if (linkHost === normalizedFinalHost || linkHost.endsWith(`.${normalizedFinalHost}`)) {
-      details.internalLinks++;
-    } else {
-      details.externalLinks++;
-    }
-  });
-
-  // Check structured data (case-insensitive MIME type, handles parameters & arrays)
-  $('script[type]').each((_, el) => {
-    const typeAttr = ($(el).attr('type') || '').split(';', 1)[0].trim().toLowerCase();
-    if (typeAttr !== 'application/ld+json') return;
-    try {
-      const data: unknown = JSON.parse($(el).html() || '');
-      if (!data || typeof data !== 'object') return;
-      const types = extractJsonLdTypes(data);
-      if (types.length > 0) {
-        details.structuredData.types.push(...types);
-        details.structuredData.present = true;
-      }
-    } catch {
-      // Ignore malformed JSON-LD blocks
-    }
-  });
-
+  // Check structured data
   if (!details.structuredData.present) {
     score -= 5;
     issues.push({
@@ -356,13 +516,6 @@ export async function assessTechnicalSEO(
   }
 
   // Check Open Graph
-  const ogTags: string[] = [];
-  $('meta[property]').each((_, el) => {
-    const prop = ($(el).attr('property') || '').trim();
-    if (prop.toLowerCase().startsWith('og:')) {
-      ogTags.push(prop);
-    }
-  });
   details.openGraph = { present: ogTags.length > 0, tags: ogTags };
 
   if (ogTags.length === 0) {
@@ -376,15 +529,9 @@ export async function assessTechnicalSEO(
     recommendations.push('Add Open Graph meta tags for social sharing');
   }
 
-  // Check robots.txt via shared bounded fetcher
-  const robotsUrl = new URL('/robots.txt', finalUrl).href;
-  details.robotsTxt.url = robotsUrl;
-  try {
-    const robotsResponse = await fetchResource(robotsUrl, {
-      ...options,
-      accept: 'text/plain,*/*;q=0.8',
-      throwOnHttpError: false,
-    });
+  // Await robots.txt started earlier
+  const robotsResponse = await robotsPromise;
+  if (robotsResponse) {
     if (robotsResponse.ok) {
       const robotsTxt = robotsResponse.text;
       details.robotsTxt.present = true;
@@ -412,40 +559,40 @@ export async function assessTechnicalSEO(
       });
       recommendations.push('Create a robots.txt file with sitemap reference');
     }
-  } catch {
-    // Network/timeout errors on optional robots.txt probe are non-fatal
   }
 
-  // Check sitemap via shared bounded fetcher
-  const sitemapUrls = [
-    new URL('/sitemap.xml', finalUrl).href,
-    new URL('/sitemap_index.xml', finalUrl).href,
-  ];
+  // Await primary /sitemap.xml started earlier; fall back to /sitemap_index.xml only if needed
+  const primarySitemapResponse = await primarySitemapPromise;
+  if (primarySitemapResponse?.ok) {
+    const parsedSitemap = parseXmlSitemap(primarySitemapResponse.text);
+    if (parsedSitemap.valid) {
+      details.sitemap = {
+        present: true,
+        url: primarySitemapResponse.finalUrl,
+        entriesCount: parsedSitemap.entriesCount,
+      };
+    }
+  }
 
-  for (const sitemapUrl of sitemapUrls) {
+  if (!details.sitemap.present) {
     try {
-      const sitemapResponse = await fetchResource(sitemapUrl, {
+      const fallbackResponse = await fetchResource(fallbackSitemapUrl, {
         ...options,
         accept: 'application/xml,text/xml,*/*;q=0.8',
         throwOnHttpError: false,
       });
-      if (sitemapResponse.ok) {
-        const sitemapContent = sitemapResponse.text;
-        const isXmlSitemap = /<(?:[\w-]+:)?(?:urlset|sitemapindex|url|sitemap)\b/i.test(
-          sitemapContent,
-        );
-        if (isXmlSitemap) {
-          const entryMatches = sitemapContent.match(/<(?:[\w-]+:)?(?:url|sitemap)\b[^>]*>/gi);
+      if (fallbackResponse.ok) {
+        const parsedSitemap = parseXmlSitemap(fallbackResponse.text);
+        if (parsedSitemap.valid) {
           details.sitemap = {
             present: true,
-            url: sitemapResponse.finalUrl,
-            entriesCount: entryMatches ? entryMatches.length : 0,
+            url: fallbackResponse.finalUrl,
+            entriesCount: parsedSitemap.entriesCount,
           };
-          break;
         }
       }
     } catch {
-      // Try next candidate sitemap URL
+      // Optional sitemap probe errors are non-fatal
     }
   }
 
